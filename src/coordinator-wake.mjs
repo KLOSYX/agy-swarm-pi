@@ -26,8 +26,9 @@ export class CoordinatorWake {
 
   ready() {
     try {
-      const { pid } = JSON.parse(fs.readFileSync(path.join(this.directory, 'ready.json'), 'utf8'));
-      return processIsAlive(pid);
+      const { pid, agentApiReadyUntil } = JSON.parse(fs.readFileSync(path.join(this.directory, 'ready.json'), 'utf8'));
+      return Number.isSafeInteger(agentApiReadyUntil) &&
+        agentApiReadyUntil > Date.now() && processIsAlive(pid);
     } catch (err) {
       if (err.code !== 'ENOENT') console.error('Pi Swarm wake readiness:', err.message);
       return false;
