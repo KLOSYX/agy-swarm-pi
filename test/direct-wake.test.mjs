@@ -31,8 +31,8 @@ async function until(check, timeout = 5000) {
   assert.fail('Timed out waiting for the coordinator wake');
 }
 
-test('the sidecar delivers on idle and retries an unacknowledged wake', { skip: process.platform === 'win32' }, async (t) => {
-  const appData = await mkdtemp(path.join(tmpdir(), 'swarm-direct-wake-'));
+test('the sidecar probes its entry point, delivers on idle, and retries an unacknowledged wake', async (t) => {
+  const appData = await mkdtemp(path.join(tmpdir(), 'swarm direct wake-'));
   const dataDir = path.join(appData, 'plugin_data', 'swarm-pi');
   const runtimeDir = path.join(appData, 'sidecar_data', 'swarm-pi', 'coordinator', 'data');
   const directory = path.join(dataDir, 'direct-wake');
@@ -58,22 +58,51 @@ test('the sidecar delivers on idle and retries an unacknowledged wake', { skip: 
 
   const capture = path.join(appData, 'capture.json');
   const failFirst = path.join(appData, 'attempted');
+  const enableApi = path.join(appData, 'agentapi-enabled');
+  const probeAttempted = path.join(appData, 'probe-attempted');
   const executableDir = path.join(appData, 'bin');
   await mkdir(executableDir, { recursive: true });
-  await writeFile(path.join(executableDir, 'agentapi'), `#!${process.execPath}
+  const mockAgentApi = `#!${process.execPath}
 const fs = require('node:fs');
+if (process.argv[2] === '--help') {
+  fs.writeFileSync(${JSON.stringify(probeAttempted)}, '');
+  if (!fs.existsSync(${JSON.stringify(enableApi)})) process.exit(1);
+  console.log('agentapi send-message <conversation_id> <prompt>');
+  process.exit(0);
+}
 if (!fs.existsSync(${JSON.stringify(failFirst)})) {
   fs.writeFileSync(${JSON.stringify(failFirst)}, '');
   process.exit(1);
 }
 fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-`, { mode: 0o700 });
+`;
+  if (process.platform === 'win32') {
+    await writeFile(path.join(executableDir, 'agentapi.cjs'), mockAgentApi);
+    await writeFile(path.join(executableDir, 'agentapi.bat'),
+      '@echo off\r\n"%SWARM_WAKE_TEST_NODE%" "%~dp0agentapi.cjs" %*\r\n');
+  } else {
+    await writeFile(path.join(executableDir, 'agentapi'), mockAgentApi, { mode: 0o700 });
+  }
   let sidecar;
+  function startSidecar() {
+    sidecar = spawn(process.execPath, [path.resolve('sidecars/coordinator/main.mjs')], {
+      env: {
+        ...process.env,
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: runtimeDir,
+        PATH: `${executableDir}${path.delimiter}${process.env.PATH}`,
+        SWARM_WAKE_TEST_NODE: process.execPath,
+      },
+      stdio: 'ignore',
+    });
+  }
+  async function stopSidecar() {
+    if (!sidecar || sidecar.exitCode !== null || sidecar.signalCode !== null) return;
+    const closed = new Promise((resolve) => sidecar.once('close', resolve));
+    sidecar.kill();
+    await closed;
+  }
   t.after(async () => {
-    if (sidecar?.exitCode === null && sidecar.signalCode === null) {
-      sidecar.kill();
-      await new Promise((resolve) => sidecar.once('close', resolve));
-    }
+    await stopSidecar();
     await rm(appData, { recursive: true, force: true });
   });
 
@@ -117,11 +146,19 @@ fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(
   assert.equal(await readJson(pending), null, 'Routine progress must leave coordinator idle');
   finish.get('verifier')({ ...coderResult, result_text: 'Second private result' });
   await until(async () => (await readJson(pending))?.number === 4);
-  sidecar = spawn(process.execPath, [path.resolve('sidecars/coordinator/main.mjs')], {
-    env: { ...process.env, ANTIGRAVITY_EXECUTABLE_DATA_DIR: runtimeDir, PATH: `${executableDir}:${process.env.PATH}` },
-    stdio: 'ignore',
+  const readyPath = path.join(directory, 'ready.json');
+  startSidecar();
+  await until(() => readFile(probeAttempted).catch(() => null));
+  await until(async () => {
+    const ready = await readJson(readyPath);
+    return ready?.pid === sidecar.pid && ready.agentApiReadyUntil === 0;
   });
-  await until(() => readJson(path.join(directory, 'ready.json')));
+  assert.equal((await success('pi_swarm_read', { boardId: id })).coordinatorWakeReady, false);
+  assert.equal((await readJson(pending)).number, 4, 'An unavailable entry point must leave the wake queued');
+  await stopSidecar();
+  await writeFile(enableApi, '');
+  startSidecar();
+  await until(async () => (await readJson(readyPath))?.agentApiReadyUntil > Date.now());
   assert.equal((await success('pi_swarm_read', { boardId: id })).coordinatorWakeReady, true);
   await delay(1250);
   assert.equal(await readFile(failFirst).catch(() => null), null, 'Busy coordinator must have no delivery attempt');
@@ -187,6 +224,10 @@ test('an unavailable sidecar does not lose coordinator posts or errors', async (
   await until(async () => (await readJson(pending))?.number === 6);
   assert.equal(boards.read(id).members[2].status, 'working');
   writeJsonAtomic(path.join(wakeDir, 'ready.json'), { pid: process.pid });
+  assert.equal(boards.watch(id, 4, hostBinding).coordinatorWakeReady, false, 'A legacy PID-only marker is not ready');
+  writeJsonAtomic(path.join(wakeDir, 'ready.json'), { pid: process.pid, agentApiReadyUntil: Date.now() - 1 });
+  assert.equal(boards.watch(id, 4, hostBinding).coordinatorWakeReady, false, 'An expired probe is not ready');
+  writeJsonAtomic(path.join(wakeDir, 'ready.json'), { pid: process.pid, agentApiReadyUntil: Date.now() + 45000 });
   assert.equal(boards.watch(id, 4, hostBinding).coordinatorWakeReady, true);
   assert.equal((await readJson(pending)).number, 6, 'An earlier cursor must not replace a newer queued error');
   finish.get('active')({ status: 'completed', result_text: 'All done' });
