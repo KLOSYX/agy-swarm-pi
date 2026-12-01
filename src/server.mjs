@@ -13,6 +13,8 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 import {
+  CLAUDE_PERMISSION_MODES,
+  CLAUDE_THINKING_LEVELS,
   CODEX_SANDBOX_MODES,
   CODEX_THINKING_LEVELS,
   DEFAULT_SETTINGS,
@@ -24,6 +26,7 @@ import {
 import { SwarmBoards } from './board.mjs';
 import { PiTaskManager, resolvePiExecutable } from './pi-runner.mjs';
 import { resolveCodexExecutable } from './codex-runner.mjs';
+import { resolveClaudeExecutable } from './claude-runner.mjs';
 import { PluginUpdates, updateError } from './plugin-updates.mjs';
 import pluginManifest from '../plugin.json' with { type: 'json' };
 
@@ -112,9 +115,10 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
 
   async function buildAppState(extra = {}) {
     const [settings, language] = await Promise.all([settingsStore.load(), loadLanguage()]);
-    const [piStatus, codexStatus] = await Promise.all([
+    const [piStatus, codexStatus, claudeStatus] = await Promise.all([
       resolvePiExecutable(settings.piPath),
       resolveCodexExecutable(settings.codexPath),
+      resolveClaudeExecutable(settings.claudePath),
     ]);
     return {
       language,
@@ -125,8 +129,11 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
       roleThinkingOptions: ROLE_THINKING_OPTIONS,
       codexThinkingLevels: CODEX_THINKING_LEVELS,
       codexSandboxModes: CODEX_SANDBOX_MODES,
+      claudeThinkingLevels: CLAUDE_THINKING_LEVELS,
+      claudePermissionModes: CLAUDE_PERMISSION_MODES,
       piStatus,
       codexStatus,
+      claudeStatus,
       modelsCache: taskManager.modelsCache,
       recentTasks: taskManager.listTasks({ limit: 25 }),
       settingsPath: settingsStore.filePath,
@@ -419,7 +426,7 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
       worktree: z.boolean().optional(),
       model: z.string().optional(),
       thinking: z.enum(TASK_THINKING_LEVELS).optional(),
-      tools: z.string().optional().describe('Pi only. Omit when Codex is selected.'),
+      tools: z.string().optional().describe('Pi only. Omit when Codex or Claude Code is selected.'),
       timeoutSec: z.number().int().min(10).max(7200).optional(),
     })).min(1).max(12),
   }, (args) => boards.create(args));
@@ -461,7 +468,7 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
     {
       title: 'Get Pi Swarm Settings',
       description:
-        'Inspect the selected external harness, Pi and Codex executable availability, and model and role settings. The harness is selected in the Pi Swarm panel.',
+        'Inspect the selected external harness, Pi, Codex, and Claude Code executable availability, and model and role settings. The harness is selected in the Pi Swarm panel.',
       inputSchema: {},
     },
     async () => {
@@ -470,6 +477,7 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
         return jsonToolResult({
           piStatus: state.piStatus,
           codexStatus: state.codexStatus,
+          claudeStatus: state.claudeStatus,
           settings: state.settings,
           settingsPath: state.settingsPath,
         });
@@ -484,10 +492,11 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
     {
       title: 'Update Pi Swarm Settings',
       description:
-            'Update Swarm executable paths and model, reasoning, sandbox, tool, and timeout presets.',
+            'Update Swarm executable paths and model, reasoning, sandbox, permission, tool, and timeout presets.',
       inputSchema: {
         piPath: z.string().optional().describe('Path to pi binary or "auto"'),
         codexPath: z.string().optional().describe('Path to the Codex CLI or "auto"'),
+        claudePath: z.string().optional().describe('Path to the Claude Code CLI or "auto"'),
         default: z
           .object({
             model: z.string().optional(),
@@ -496,6 +505,10 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
             codexModel: z.string().optional(),
             codexThinking: z.enum(['', ...CODEX_THINKING_LEVELS]).optional(),
             codexSandbox: z.enum(CODEX_SANDBOX_MODES).optional(),
+            claudeModel: z.string().optional(),
+            claudeThinking: z.enum(['', ...CLAUDE_THINKING_LEVELS]).optional(),
+            claudePermissionMode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
+            claudeAllowedTools: z.string().optional(),
             timeoutSec: z.number().int().min(10).max(7200).optional(),
           })
           .optional(),
@@ -509,6 +522,10 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
                 codexModel: z.string().optional(),
                 codexThinking: z.enum(['', ...CODEX_THINKING_LEVELS]).optional(),
                 codexSandbox: z.enum(['inherit', ...CODEX_SANDBOX_MODES]).optional(),
+                claudeModel: z.string().optional(),
+                claudeThinking: z.enum(['', ...CLAUDE_THINKING_LEVELS]).optional(),
+                claudePermissionMode: z.enum(['inherit', ...CLAUDE_PERMISSION_MODES]).optional(),
+                claudeAllowedTools: z.string().optional(),
                 timeoutSec: z.number().int().min(10).max(7200).nullable().optional(),
               })
               .nullable(),
@@ -520,8 +537,8 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
     async (args) => {
       try {
         await taskManager.updateSettings(args);
-        const { piStatus, codexStatus, settings } = await buildAppState();
-        return jsonToolResult({ piStatus, codexStatus, settings });
+        const { piStatus, codexStatus, claudeStatus, settings } = await buildAppState();
+        return jsonToolResult({ piStatus, codexStatus, claudeStatus, settings });
       } catch (err) {
         return errorToolResult(err);
       }
@@ -573,7 +590,7 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
           .enum(TASK_THINKING_LEVELS)
           .optional()
           .describe('Optional thinking level override'),
-        tools: z.string().optional().describe('Optional comma-separated tool allowlist for Pi. Omit when Codex is selected.'),
+        tools: z.string().optional().describe('Optional comma-separated tool allowlist for Pi. Omit when Codex or Claude Code is selected.'),
         timeoutSec: z.number().int().min(10).max(7200).optional(),
         sessionKey: z
           .string()

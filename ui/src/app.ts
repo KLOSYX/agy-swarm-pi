@@ -7,7 +7,7 @@ import { z } from 'zod/v4';
 import { panelText, thinkingLabel, type Language } from './locale';
 import pluginManifest from '../../plugin.json';
 
-type Harness = 'pi' | 'codex';
+type Harness = 'pi' | 'codex' | 'claude';
 
 interface Profile {
   model: string;
@@ -17,6 +17,10 @@ interface Profile {
   codexModel: string;
   codexThinking: string;
   codexSandbox: string;
+  claudeModel: string;
+  claudeThinking: string;
+  claudePermissionMode: string;
+  claudeAllowedTools: string;
 }
 
 interface Settings {
@@ -24,6 +28,7 @@ interface Settings {
   harness: Harness;
   piPath: string;
   codexPath: string;
+  claudePath: string;
   default: Profile;
   roles: Record<string, Profile>;
 }
@@ -149,8 +154,11 @@ interface AppState {
   roleThinkingOptions: string[];
   codexThinkingLevels: string[];
   codexSandboxModes: string[];
+  claudeThinkingLevels: string[];
+  claudePermissionModes: string[];
   piStatus: { found: boolean; path: string | null; searched: string[] };
   codexStatus: AppState['piStatus'];
+  claudeStatus: AppState['piStatus'];
   modelsCache: {
     updatedAt: string | null;
     models: Array<{ id: string; raw: string }>;
@@ -165,7 +173,7 @@ interface AppState {
 
 const root = document.getElementById('app') as HTMLElement;
 const app = new App({ name: 'Pi Swarm', version: pluginManifest.version }, {});
-const harnessName = { pi: 'Pi', codex: 'Codex' };
+const harnessName: Record<Harness, string> = { pi: 'Pi', codex: 'Codex', claude: 'Claude Code' };
 const brand = `<svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
   <path d="M8 20.5 16 7l8 13.5M8 20.5h16M16 7v18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
   <circle cx="16" cy="7" r="2.6" fill="currentColor"/>
@@ -180,6 +188,7 @@ const glyphs = {
   send: '<path d="m3 8 10-5-3 10-2.5-4.5L3 8Zm4.5.5L13 3"/>',
   file: '<path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3M6 8h4m-4 2.5h4"/>',
   terminal: '<path d="M2.5 3.5h11v9h-11zM5 6l2 2-2 2m4 0h2"/>',
+  spark: '<path d="M8 2.5v11M2.5 8h11M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>',
   chevron: '<path d="m5 6.5 3 3 3-3"/>',
   branch: '<path d="M5 6v4m2 2h1a3 3 0 0 0 3-3V6"/><circle cx="5" cy="4.5" r="1.5"/><circle cx="5" cy="11.5" r="1.5"/><circle cx="11" cy="4.5" r="1.5"/>',
 };
@@ -840,30 +849,87 @@ function renderCodexFields(current: AppState, profile: Profile, roleName?: strin
     </div>`;
 }
 
+function renderClaudeFields(current: AppState, profile: Profile, roleName?: string): string {
+  const scope = (field: 'claudeModel' | 'claudeThinking' | 'claudePermissionMode' | 'claudeAllowedTools') =>
+    roleName ? `data-role-field="${field}" data-role-name="${escapeHtml(roleName)}"` : `data-claude-default="${field}"`;
+  const fallback = roleName ? labels.inheritDefault : labels.cliDefault;
+  const id = roleName ? `role-${escapeHtml(roleName)}` : 'def';
+  return `
+    <div class="field">
+      <label for="${id}-claude-model">${labels.claudeModel}</label>
+      <input id="${id}-claude-model" type="text" ${scope('claudeModel')} value="${escapeHtml(profile.claudeModel || '')}" placeholder="${fallback}" />
+    </div>
+    <div class="field">
+      <label for="${id}-claude-thinking">${labels.claudeThinking}</label>
+      <select id="${id}-claude-thinking" ${scope('claudeThinking')}>
+        <option value="">${fallback}</option>
+        ${current.claudeThinkingLevels.map((level) =>
+          `<option value="${level}" ${profile.claudeThinking === level ? 'selected' : ''}>${escapeHtml(thinkingLabel(language, level))}</option>`).join('')}
+      </select>
+    </div>
+    <div class="field">
+      <label for="${id}-claude-permission-mode">${labels.claudePermissionMode}</label>
+      <select id="${id}-claude-permission-mode" ${scope('claudePermissionMode')}>
+        ${roleName ? '<option value="inherit">' + labels.inheritDefault + '</option>' : ''}
+        ${current.claudePermissionModes.map((mode) =>
+          `<option value="${mode}" ${profile.claudePermissionMode === mode ? 'selected' : ''}>${mode}</option>`).join('')}
+      </select>
+    </div>
+    <div class="field">
+      <label for="${id}-claude-allowed-tools">${labels.claudeAllowedTools}</label>
+      <input id="${id}-claude-allowed-tools" type="text" ${scope('claudeAllowedTools')} value="${escapeHtml(profile.claudeAllowedTools || '')}" placeholder="${roleName ? labels.inheritDefault : labels.claudeAllowedToolsPlaceholder}" />
+    </div>`;
+}
+
+function harnessStatusFor(current: AppState, harness: Harness): AppState['piStatus'] {
+  return harness === 'codex'
+    ? current.codexStatus
+    : harness === 'claude'
+      ? current.claudeStatus
+      : current.piStatus;
+}
+
 function renderHarnessPicker(current: AppState, currentDraft: Settings): string {
-  const codex = currentDraft.harness === 'codex';
-  const cards = (['pi', 'codex'] as const).map((harness) => {
-    const status = harness === 'pi' ? current.piStatus : current.codexStatus;
-    return `<button type="button" class="harness-card" data-harness="${harness}" aria-pressed="${currentDraft.harness === harness}">
+  const selected = currentDraft.harness;
+  const cards = (['pi', 'codex', 'claude'] as const).map((harness) => {
+    const status = harnessStatusFor(current, harness);
+    const glyph = harness === 'pi' ? 'π' : harness === 'codex' ? icon('terminal') : icon('spark');
+    const hint = harness === 'pi'
+      ? labels.piHarnessHint
+      : harness === 'codex'
+        ? labels.codexHarnessHint
+        : labels.claudeHarnessHint;
+    return `<button type="button" class="harness-card" data-harness="${harness}" aria-pressed="${selected === harness}">
       <span class="harness-card-heading">
-        <span class="harness-icon" aria-hidden="true">${harness === 'pi' ? 'π' : icon('terminal')}</span>
+        <span class="harness-icon" aria-hidden="true">${glyph}</span>
         <strong>${harnessName[harness]}</strong>
         <span class="status-pill ${status.found ? 'ok' : 'warn'}">${status.found ? labels.found : labels.missing}</span>
       </span>
-      <span class="hint">${harness === 'pi' ? labels.piHarnessHint : labels.codexHarnessHint}</span>
+      <span class="hint">${hint}</span>
       <span class="harness-path mono">${escapeHtml(status.path || labels.noBinaryPath)}</span>
     </button>`;
   }).join('');
+  const pathLabel = selected === 'codex'
+    ? labels.codexExecutable
+    : selected === 'claude'
+      ? labels.claudeExecutable
+      : labels.piExecutable;
+  const pathValue = selected === 'codex'
+    ? currentDraft.codexPath
+    : selected === 'claude'
+      ? currentDraft.claudePath
+      : currentDraft.piPath;
   return `<section class="card settings-card">
     <h2 id="harness-title">${labels.harness}</h2>
     <select id="harness" hidden aria-labelledby="harness-title">
-      <option value="pi" ${codex ? '' : 'selected'}>Pi</option>
-      <option value="codex" ${codex ? 'selected' : ''}>Codex</option>
+      <option value="pi" ${selected === 'pi' ? 'selected' : ''}>Pi</option>
+      <option value="codex" ${selected === 'codex' ? 'selected' : ''}>Codex</option>
+      <option value="claude" ${selected === 'claude' ? 'selected' : ''}>Claude Code</option>
     </select>
     <div class="harness-grid" role="group" aria-labelledby="harness-title">${cards}</div>
     <div class="field">
-      <label for="harness-path">${codex ? labels.codexExecutable : labels.piExecutable}</label>
-      <input id="harness-path" type="text" value="${escapeHtml(codex ? currentDraft.codexPath : currentDraft.piPath)}" placeholder="auto" />
+      <label for="harness-path">${pathLabel}</label>
+      <input id="harness-path" type="text" value="${escapeHtml(pathValue)}" placeholder="auto" />
     </div>
     <p class="hint">${labels.harnessHelp}</p>
   </section>`;
@@ -961,7 +1027,7 @@ async function runUpdate(action: 'checking' | 'installing') {
 function renderSettingsTab(current: AppState, currentDraft: Settings): string {
   const models = current.modelsCache.models || [];
   const roleEntries = Object.entries(currentDraft.roles || {});
-  const codex = currentDraft.harness === 'codex';
+  const harness = currentDraft.harness;
 
   return `
     <datalist id="pi-models-datalist">
@@ -974,7 +1040,11 @@ function renderSettingsTab(current: AppState, currentDraft: Settings): string {
     <section class="card settings-card">
       <h2>${labels.globalDefaults}</h2>
       <div class="grid-2">
-      ${codex ? renderCodexFields(current, currentDraft.default) : `
+      ${harness === 'codex'
+        ? renderCodexFields(current, currentDraft.default)
+        : harness === 'claude'
+          ? renderClaudeFields(current, currentDraft.default)
+          : `
         <div class="field">
           <label for="def-model">${labels.defaultModel}</label>
           <input id="def-model" type="text" list="pi-models-datalist" value="${escapeHtml(currentDraft.default.model)}" placeholder="${labels.exampleModel}" />
@@ -1017,7 +1087,11 @@ function renderSettingsTab(current: AppState, currentDraft: Settings): string {
             <button type="button" class="btn sm danger" data-delete-role="${escapeHtml(roleName)}">${labels.deleteRole}</button>
           </div>
           <div class="grid-2">
-            ${codex ? renderCodexFields(current, role, roleName) : `
+            ${harness === 'codex'
+              ? renderCodexFields(current, role, roleName)
+              : harness === 'claude'
+                ? renderClaudeFields(current, role, roleName)
+                : `
             <div class="field">
               <label for="role-${escapeHtml(roleName)}-model">${labels.roleModel}</label>
               <input id="role-${escapeHtml(roleName)}-model" type="text" list="pi-models-datalist" data-role-field="model" data-role-name="${escapeHtml(roleName)}" value="${escapeHtml(role.model || '')}" placeholder="${labels.inheritDefault}" />
@@ -1055,9 +1129,20 @@ function renderSettingsTab(current: AppState, currentDraft: Settings): string {
 }
 
 function renderHeader(current: AppState): string {
-  const codex = current.settings.harness === 'codex';
-  const activeHarness = harnessName[current.settings.harness];
-  const status = codex ? current.codexStatus : current.piStatus;
+  const harness = current.settings.harness;
+  const isPi = harness === 'pi';
+  const activeHarness = harnessName[harness];
+  const status = harnessStatusFor(current, harness);
+  const detectLabel = harness === 'codex'
+    ? labels.detectCodex
+    : harness === 'claude'
+      ? labels.detectClaude
+      : labels.detectPi;
+  const installHint = harness === 'codex'
+    ? labels.installCodex
+    : harness === 'claude'
+      ? labels.installClaude
+      : labels.installPi;
   const tabs = { board: labels.boardTab, tasks: labels.tasksTab, settings: labels.settingsTab };
   return `<header class="app-header">
     <div class="header">
@@ -1072,16 +1157,16 @@ function renderHeader(current: AppState): string {
       <div class="card-header">
         <h2 class="card-title">${labels.environment}</h2>
         <button id="btn-refresh-models" class="btn sm" type="button" ${busy ? 'disabled' : ''}>
-          ${busy ? labels.checkingHarness : codex ? labels.detectCodex : labels.detectPi}
+          ${busy ? labels.checkingHarness : detectLabel}
         </button>
       </div>
       <dl class="metadata runtime-metadata">
         ${metadata(labels.binaryPath, status.path || labels.noBinaryPath)}
         ${metadata(labels.settingsFile, current.settingsPath)}
       </dl>
-      ${status.found ? '' : `<p class="callout is-warning">${codex ? labels.installCodex : labels.installPi}</p>`}
-      ${!codex && current.modelsCache.error ? `<p class="callout is-warning">${labels.modelRefresh} · ${escapeHtml(current.modelsCache.error)}</p>`
-        : !codex && current.modelsCache.models.length ? `<p class="hint">${labels.cachedModels(current.modelsCache.models.length)}</p>` : ''}
+      ${status.found ? '' : `<p class="callout is-warning">${installHint}</p>`}
+      ${isPi && current.modelsCache.error ? `<p class="callout is-warning">${labels.modelRefresh} · ${escapeHtml(current.modelsCache.error)}</p>`
+        : isPi && current.modelsCache.models.length ? `<p class="hint">${labels.cachedModels(current.modelsCache.models.length)}</p>` : ''}
     </section>
     <div class="navigation">
       <nav class="tabs" aria-label="${labels.tabs}">
@@ -1507,7 +1592,11 @@ function bindEvents() {
 
   harnessSelect?.addEventListener('change', () => {
     if (!draft) return;
-    draft.harness = harnessSelect.value === 'codex' ? 'codex' : 'pi';
+    draft.harness = harnessSelect.value === 'codex'
+      ? 'codex'
+      : harnessSelect.value === 'claude'
+        ? 'claude'
+        : 'pi';
     dirty = true;
     render();
     root.querySelector<HTMLButtonElement>(`[data-harness="${draft.harness}"]`)?.focus({ preventScroll: true });
@@ -1523,6 +1612,7 @@ function bindEvents() {
   harnessPathInput?.addEventListener('input', () => {
     if (draft) {
       if (draft.harness === 'codex') draft.codexPath = harnessPathInput.value;
+      else if (draft.harness === 'claude') draft.claudePath = harnessPathInput.value;
       else draft.piPath = harnessPathInput.value;
       markDirty();
     }
@@ -1531,6 +1621,14 @@ function bindEvents() {
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       if (!draft) return;
       const field = el.dataset.codexDefault as 'codexModel' | 'codexThinking' | 'codexSandbox';
+      draft.default[field] = el.value;
+      markDirty();
+    });
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-claude-default]').forEach((el) => {
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
+      if (!draft) return;
+      const field = el.dataset.claudeDefault as 'claudeModel' | 'claudeThinking' | 'claudePermissionMode' | 'claudeAllowedTools';
       draft.default[field] = el.value;
       markDirty();
     });
@@ -1617,6 +1715,10 @@ function bindEvents() {
       codexModel: '',
       codexThinking: '',
       codexSandbox: 'inherit',
+      claudeModel: '',
+      claudeThinking: '',
+      claudePermissionMode: 'inherit',
+      claudeAllowedTools: '',
     };
     newRoleName = '';
     dirty = true;

@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-在 **Google Antigravity** 中运行 `/swarm_pi`，就能把一项任务拆给多个成员并行处理。选用 **Codex** 时，Gemini 拆任务、派工和跟进，GPT 通过 Codex CLI 实现功能、补测试、审查代码。也可以切换到 **Pi**，使用自己配置的模型服务。
+在 **Google Antigravity** 中运行 `/swarm_pi`，就能把一项任务拆给多个成员并行处理。选用 **Codex** 或 **Claude Code** 时，Gemini 拆任务、派工和跟进，GPT 或 Claude 通过对应 CLI 实现功能、补测试、审查代码。也可以切换到 **Pi**，使用自己配置的模型服务。
 
 **把 Antigravity 用量留给协调。** 成员执行任务时使用所选 CLI 自己的认证与额度，Antigravity 用量用于 Gemini 的规划、派工和跟进。进度、交接和结果都汇总在同一块看板上。需要并行改代码时，可给成员分配独立的 Git worktree。
 
@@ -14,7 +14,7 @@
 
 - **后台协调**。通过 MCP 派工，使用 Pi Swarm 面板查看成员进度。看板出现需要跟进的事件时，自动唤醒原会话。
 - **Git Worktree 隔离**。`pi_submit_task(..., worktree: true)` 为并发写入创建独立 worktree 和 `swarm-pi/*` 分支。任务完成后可查看变更并清理工作树。
-- **共享消息板和角色设置**。在 Pi Swarm 面板选择成员的 Subagent 卡片，可查看该成员的职责说明，以及最近任务的状态、耗时、工具调用、模型、工作树和日志路径等可用信息。可为 `coder`、`verifier`、`researcher` 等角色配置模型、推理档位和超时。Pi 可配置工具白名单，Codex 可配置沙箱。
+- **共享消息板和角色设置**。在 Pi Swarm 面板选择成员的 Subagent 卡片，可查看该成员的职责说明，以及最近任务的状态、耗时、工具调用、模型、工作树和日志路径等可用信息。可为 `coder`、`verifier`、`researcher` 等角色配置模型、推理档位和超时。Pi 可配置工具白名单，Codex 可配置沙箱，Claude Code 可配置权限模式和 `--allowedTools`。
 - **预构建安装包**。仓库和 Release 包包含 MCP 服务、面板与协调器 Sidecar。Antigravity 直接通过 Node.js 启动服务。
 
 ---
@@ -32,6 +32,13 @@ npm install -g @mariozechner/pi-coding-agent
 ```bash
 npm install -g @openai/codex
 codex login
+```
+
+使用 Claude Code 时，插件复用 CLI 已保存的登录状态或 API 凭证。模型字段留空时，使用 Claude Code CLI 的模型配置。
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+claude auth login
 ```
 
 ---
@@ -90,12 +97,12 @@ agy plugin install ./agy-swarm-pi
 ## 使用说明
 
 1. 安装完成后，如客户端已打开，请在右上角 `... > MCP Servers` 刷新 `swarm-pi_pi`（或重启 Antigravity 窗口）。
-2. 在 Antigravity 侧边栏或对话右上角 `+` 菜单打开 **Pi Swarm**。在 **Language** 中可选择 **简体中文**。进入 **模型与角色设置**，在 **当前执行器** 中选 **Pi** 或 **Codex** 后保存。初始选项为 Pi。Codex 默认使用只读沙箱，内置 `coder` 角色可写入工作区。
+2. 在 Antigravity 侧边栏或对话右上角 `+` 菜单打开 **Pi Swarm**。在 **Language** 中可选择 **简体中文**。进入 **模型与角色设置**，在 **当前执行器** 中选 **Pi**、**Codex** 或 **Claude Code** 后保存。初始选项为 Pi。Codex 默认使用只读沙箱，内置 `coder` 角色可写入工作区；Claude Code 默认使用 `dontAsk` 权限模式，内置 `coder` 角色使用 `acceptEdits`（也可按全局或角色配置 `--allowedTools`）。
 3. 在对话中输入 `/swarm_pi <你的任务>`，协调器创建消息板、添加命名成员并派发任务。在 **Pi Swarm > 共享消息板** 选择成员并发送追加指令。空闲成员接着原会话处理，工作中的成员依次处理排队消息。
 
 成员通过最终回复中的 `SWARM_POST @成员 消息` 交接。重复交接或达到安全上限时，协调器可查看被暂缓的原始消息，再决定是否继续派单。切换执行器前，请先等待任务完成或取消任务。旧看板可继续查看，切回原执行器后可继续发消息。
 
-插件数据目录保存看板历史、协调器游标、派单去重键、任务日志、Pi 会话文件和 Codex 会话 ID。MCP 重启时会恢复看板，并把尚未确认的派单标记为中断，供协调器核对后续处理。Codex 会话正文由其 CLI 保存。Codex 的 JSONL 输出未上报实际模型，面板会单独显示配置模型。
+插件数据目录保存看板历史、协调器游标、派单去重键、任务日志、Pi 会话文件和 Codex / Claude Code 会话 ID。MCP 重启时会恢复看板，并把尚未确认的派单标记为中断，供协调器核对后续处理。Codex 与 Claude Code 会话正文由各自 CLI 保存。Codex 的 JSONL 输出未上报实际模型，面板会单独显示配置模型。
 
 ### 从面板更新
 

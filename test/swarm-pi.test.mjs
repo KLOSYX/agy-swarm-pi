@@ -21,6 +21,7 @@ import {
 } from '../src/pi-runner.mjs';
 import { createSwarmPiServer } from '../src/server.mjs';
 import { buildCodexArgs, parseCodexJsonOutput } from '../src/codex-runner.mjs';
+import { buildClaudeArgs, parseClaudeJsonOutput } from '../src/claude-runner.mjs';
 
 async function withTempDir(fn) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'swarm-pi-test-'));
@@ -226,6 +227,184 @@ test('Codex uses stdin and parses completion, usage, and terminal errors', () =>
   const failed = parseCodexJsonOutput(`${output}\n{"type":"turn.failed","error":{"message":"Login failed"}}`);
   assert.equal(failed.completed, false);
   assert.equal(failed.errorText, 'Login failed');
+});
+
+test('Claude Code settings resolve independently and validate permission modes and effort levels', async () => {
+  await withTempDir(async (dir) => {
+    const store = new SettingsStore(dir);
+    const initial = await store.load();
+    assert.equal(initial.claudePath, 'auto');
+    assert.equal(initial.default.claudePermissionMode, 'dontAsk');
+    assert.equal(initial.roles.coder.claudePermissionMode, 'acceptEdits');
+    assert.equal(initial.roles.verifier.claudePermissionMode, 'inherit');
+
+    const saved = await store.save({
+      ...initial,
+      harness: 'claude',
+      default: {
+        ...initial.default,
+        claudeModel: 'sonnet',
+        claudeThinking: 'medium',
+        claudePermissionMode: 'dontask',
+        claudeAllowedTools: 'Read, Grep , Glob',
+      },
+      roles: {
+        ...initial.roles,
+        coder: {
+          ...initial.roles.coder,
+          claudePermissionMode: 'acceptedits',
+          claudeAllowedTools: 'Read,Edit,Write,Bash',
+        },
+      },
+    });
+    assert.equal(saved.default.claudePermissionMode, 'dontAsk');
+    assert.equal(saved.roles.coder.claudePermissionMode, 'acceptEdits');
+
+    const coder = resolveEffectiveProfile(saved, { role: 'coder', thinking: 'max' });
+    assert.equal(coder.harness, 'claude');
+    assert.equal(coder.model, 'sonnet');
+    assert.equal(coder.thinking, 'max');
+    assert.equal(coder.permissionMode, 'acceptEdits');
+    assert.equal(coder.allowedTools, 'Read,Edit,Write,Bash');
+    assert.equal(coder.tools, '');
+
+    const verifier = resolveEffectiveProfile(saved, { role: 'verifier' });
+    assert.equal(verifier.permissionMode, 'dontAsk');
+    assert.equal(verifier.allowedTools, 'Read,Grep,Glob');
+    assert.equal(verifier.thinking, 'medium');
+
+    assert.throws(() => resolveEffectiveProfile(saved, { tools: 'read' }), /Pi only/);
+    assert.throws(() => resolveEffectiveProfile(saved, { thinking: 'ultra' }), /Invalid Claude Code effort level/);
+    await assert.rejects(
+      () => store.patch({ default: { claudePermissionMode: 'invalid-mode' } }),
+      /Invalid Claude Code permission mode/,
+    );
+  });
+});
+
+test('Claude Code builds CLI args and parses stream-json events, tool calls, model, and errors', () => {
+  const sid = '7f3a1c2e-9b40-4d8e-a12f-6c8b9e0d1a2b';
+  assert.deepEqual(
+    buildClaudeArgs({
+      model: 'opus',
+      thinking: 'high',
+      permissionMode: 'acceptEdits',
+      allowedTools: 'Read,Edit,Bash',
+      sessionPath: '/session',
+      sessionId: sid,
+    }),
+    [
+      '-p', '--output-format', 'stream-json', '--verbose',
+      '--resume', sid,
+      '--permission-mode', 'acceptEdits',
+      '--model', 'opus',
+      '--effort', 'high',
+      '--allowedTools', 'Read,Edit,Bash',
+    ],
+  );
+  const ephemeralArgs = buildClaudeArgs({ permissionMode: 'default' });
+  assert.ok(ephemeralArgs.includes('--no-session-persistence'));
+  assert.ok(!ephemeralArgs.includes('--permission-mode'));
+
+  const stream = [
+    'non-json prelude',
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'sonnet' }),
+    JSON.stringify({
+      type: 'assistant',
+      session_id: sid,
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [
+          { type: 'text', text: 'Checking files...' },
+          { type: 'tool_use', id: 'toolu_1', name: 'Read', input: {} },
+          { type: 'tool_use', id: 'toolu_2', name: 'Bash', input: {} },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: sid,
+      result: 'All green.',
+      usage: { input_tokens: 100, output_tokens: 40 },
+    }),
+  ].join('\r\n');
+  const parsed = parseClaudeJsonOutput(stream);
+  assert.equal(parsed.jsonEvents, 3);
+  assert.equal(parsed.sessionId, sid);
+  assert.equal(parsed.actualModel, 'claude-sonnet-4-6');
+  assert.deepEqual(parsed.toolCalls, ['Read', 'Bash']);
+  assert.deepEqual(parsed.usage, { input_tokens: 100, output_tokens: 40 });
+  assert.equal(parsed.completed, true);
+  assert.equal(parsed.finalText, 'All green.');
+  assert.equal(parsed.errorText, '');
+
+  const fallback = parseClaudeJsonOutput([
+    JSON.stringify({
+      type: 'assistant',
+      session_id: sid,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Fallback text' }] },
+    }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: '' }),
+  ].join('\n'));
+  assert.equal(fallback.completed, true);
+  assert.equal(fallback.finalText, 'Fallback text');
+
+  const denied = parseClaudeJsonOutput(JSON.stringify({
+    type: 'result',
+    subtype: 'error',
+    is_error: true,
+    session_id: sid,
+    result: '',
+    permission_denials: [{ tool_name: 'Bash' }],
+  }));
+  assert.equal(denied.completed, false);
+  assert.equal(denied.finalText, '');
+  assert.match(denied.errorText, /Permission denied: Bash/);
+});
+
+test('MCP server supports selecting Claude Code harness, updating settings, and reporting missing binary', async () => {
+  await withTempDir(async (dir) => {
+    const { server, settingsStore } = createSwarmPiServer({ dataDir: path.join(dir, 'data') });
+    await settingsStore.patch({ claudePath: path.join(dir, 'missing-claude') });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'claude-settings', version: '1.0.0' });
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const call = (name, args = {}) => client.callTool({ name, arguments: args });
+      const initial = (await call('pi_get_settings')).structuredContent;
+      assert.equal(initial.claudeStatus.found, false);
+
+      const patched = (await call('pi_update_settings', {
+        default: { claudeModel: 'opus', claudeThinking: 'high', claudePermissionMode: 'auto', claudeAllowedTools: 'Read,Bash' },
+      })).structuredContent;
+      assert.equal(patched.settings.default.claudeModel, 'opus');
+      assert.equal(patched.settings.default.claudePermissionMode, 'auto');
+      assert.equal(patched.settings.default.claudeAllowedTools, 'Read,Bash');
+
+      const switched = (await call('app_save_settings', {
+        settings: { ...patched.settings, harness: 'claude' },
+      })).structuredContent;
+      assert.equal(switched.settings.harness, 'claude');
+
+      const board = (await call('pi_create_swarm', {
+        title: 'Claude Swarm', cwd: dir, members: [{ name: 'coder', role: 'coder' }],
+      })).structuredContent;
+      assert.equal(board.harness, 'claude');
+
+      assert.equal((await call('pi_list_models')).isError, true);
+      assert.equal((await call('app_refresh_models')).structuredContent.settings.harness, 'claude');
+
+      const missing = await call('pi_submit_task', { prompt: 'Hello', cwd: dir });
+      assert.equal(missing.isError, true);
+      assert.match(missing.content[0].text, /Claude Code executable not found/);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });
 
 test('buildPiArgs, parsePiJsonOutput, and parseListModelsOutput handle edge cases', () => {

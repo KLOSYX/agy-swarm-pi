@@ -637,7 +637,7 @@ details summary { cursor: pointer; color: var(--info-text); font-size: 12px; }
   gap: 8px;
 }
 
-.harness-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.harness-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr)); }
 .harness-card {
   display: grid;
   gap: 5px;

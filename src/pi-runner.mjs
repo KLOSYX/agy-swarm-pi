@@ -9,8 +9,21 @@ import { resolveEffectiveProfile } from './config.mjs';
 import {
   buildCodexArgs, parseCodexJsonOutput, readCodexSession, resolveCodexExecutable,
 } from './codex-runner.mjs';
+import {
+  buildClaudeArgs, parseClaudeJsonOutput, readClaudeSession, resolveClaudeExecutable,
+} from './claude-runner.mjs';
 
 const execFileAsync = promisify(execFile);
+
+async function writeSessionIdAtomic(sessionPath, value, taskId) {
+  const temporaryPath = `${sessionPath}.${taskId}.tmp`;
+  try {
+    await fs.writeFile(temporaryPath, value, { mode: 0o600 });
+    await fs.rename(temporaryPath, sessionPath);
+  } finally {
+    await fs.rm(temporaryPath, { force: true }).catch(() => {});
+  }
+}
 
 async function runGit(cwd, args, timeout = 15000) {
   const { stdout, stderr } = await execFileAsync('git', args, {
@@ -310,7 +323,7 @@ export class PiTaskManager {
     this.claimWork = claimWork;
     this.tasks = new Map();
     this.worktreeLeases = new Set();
-    this.codexSessionLeases = new Set();
+    this.sessionLeases = new Set();
     this.pendingStarts = 0;
     this.updatingSettings = false;
     this.modelsCache = {
@@ -354,7 +367,7 @@ export class PiTaskManager {
   async loadPiModels({ refresh = false } = {}) {
     const settings = await this.settingsStore.load();
     if (settings.harness !== 'pi') {
-      throw new Error('Model discovery is available when Pi is selected in Settings. Codex uses its CLI model configuration or a manually entered model.');
+      throw new Error('Model discovery is available when Pi is selected in Settings. Codex and Claude Code use their CLI model configuration or a manually entered model.');
     }
     if (!refresh && this.modelsCache.updatedAt) {
       return this.modelsCache;
@@ -529,37 +542,44 @@ export class PiTaskManager {
       tools,
       timeoutSec,
     });
-    const codex = profile.harness === 'codex';
-    const resolved = codex
+    const harness = profile.harness;
+    const resolved = harness === 'codex'
       ? await resolveCodexExecutable(settings.codexPath)
-      : await resolvePiExecutable(settings.piPath);
+      : harness === 'claude'
+        ? await resolveClaudeExecutable(settings.claudePath)
+        : await resolvePiExecutable(settings.piPath);
     if (!resolved.found) {
-      throw new Error(codex
+      throw new Error(harness === 'codex'
         ? `Codex executable not found (codexPath="${settings.codexPath}"). Install the Codex CLI or configure its executable in Settings.`
-        : `Pi executable not found (piPath="${settings.piPath}"). Install @mariozechner/pi-coding-agent (e.g. npm i -g @mariozechner/pi-coding-agent) or configure piPath in Pi Swarm Settings.`);
+        : harness === 'claude'
+          ? `Claude Code executable not found (claudePath="${settings.claudePath}"). Install the Claude Code CLI or configure its executable in Settings.`
+          : `Pi executable not found (piPath="${settings.piPath}"). Install @mariozechner/pi-coding-agent (e.g. npm i -g @mariozechner/pi-coding-agent) or configure piPath in Pi Swarm Settings.`);
     }
     const key = sessionKey && String(sessionKey).trim();
-    const lease = codex && key;
-    if (lease && this.codexSessionLeases.has(lease)) {
-      throw new Error('A task is already running for this Codex session key.');
+    const lease = (harness === 'codex' || harness === 'claude') && key ? `${harness}:${key}` : null;
+    if (lease && this.sessionLeases.has(lease)) {
+      throw new Error(`A task is already running for this ${harness === 'claude' ? 'Claude Code' : 'Codex'} session key.`);
     }
-    if (lease) this.codexSessionLeases.add(lease);
+    if (lease) this.sessionLeases.add(lease);
     try {
       return await this.startTask({
         prompt, cwd, role, label, sessionKey: key, worktree, finishOnSettled,
-        profile, executable: resolved.path, codex, lease,
+        profile, executable: resolved.path, lease,
       });
     } catch (err) {
-      if (lease) this.codexSessionLeases.delete(lease);
+      if (lease) this.sessionLeases.delete(lease);
       throw err;
     }
   }
 
   async startTask({
     prompt, cwd, role, label, sessionKey, worktree, finishOnSettled,
-    profile, executable, codex, lease,
+    profile, executable, lease,
   }) {
-    const taskId = `${profile.harness}_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    const harness = profile.harness;
+    const codex = harness === 'codex';
+    const claude = harness === 'claude';
+    const taskId = `${harness}_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     const logPath = path.join(this.dataDir, 'logs', `${taskId}.log`);
 
     let worktreeInfo = null;
@@ -571,7 +591,7 @@ export class PiTaskManager {
 
     let sessionDir = null;
     let continueSession = false;
-    if (!codex && sessionKey) {
+    if (harness === 'pi' && sessionKey) {
       const safeKey = String(sessionKey)
         .trim()
         .replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -581,23 +601,34 @@ export class PiTaskManager {
     }
 
     const codexSession = codex ? await readCodexSession(this.dataDir, runCwd, sessionKey) : null;
+    const claudeSession = claude ? await readClaudeSession(this.dataDir, runCwd, sessionKey) : null;
     const outputPath = codex ? `${logPath}.reply` : null;
-    const args = codex ? buildCodexArgs({ ...profile, ...codexSession, outputPath }) : buildPiArgs({
-      model: profile.model,
-      thinking: profile.thinking,
-      tools: profile.tools,
-      mode: 'json',
-      sessionDir,
-      continueSession,
-      noSession: !sessionDir,
-    });
+    const args = codex
+      ? buildCodexArgs({ ...profile, ...codexSession, outputPath })
+      : claude
+        ? buildClaudeArgs({ ...profile, ...claudeSession })
+        : buildPiArgs({
+            model: profile.model,
+            thinking: profile.thinking,
+            tools: profile.tools,
+            mode: 'json',
+            sessionDir,
+            continueSession,
+            noSession: !sessionDir,
+          });
 
     const logStream = await fs.open(logPath, 'w');
+
+    let spawnEnv = process.env;
+    if (claude && Object.hasOwn(process.env, 'CLAUDECODE')) {
+      spawnEnv = { ...process.env };
+      delete spawnEnv.CLAUDECODE;
+    }
 
     const child = spawnWorker(executable, args, {
       cwd: runCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: process.env,
+      env: spawnEnv,
     });
 
     let resolveDone;
@@ -646,7 +677,7 @@ export class PiTaskManager {
     child.stdout.on('data', (text) => {
       task.stdout += text;
       logStream.write(text).catch(() => {});
-      if (codex || !finishOnSettled || settled) return;
+      if (harness !== 'pi' || !finishOnSettled || settled) return;
       const lines = (pendingLine + text).split('\n');
       pendingLine = lines.pop() || '';
       for (const line of lines) {
@@ -712,13 +743,7 @@ export class PiTaskManager {
             const { sessionPath, threadId } = codexSession;
             if (sessionPath && !threadId) {
               if (!parsed.threadId) throw new Error('Codex did not report a session ID');
-              const temporaryPath = `${sessionPath}.${taskId}.tmp`;
-              try {
-                await fs.writeFile(temporaryPath, parsed.threadId, { mode: 0o600 });
-                await fs.rename(temporaryPath, sessionPath);
-              } finally {
-                await fs.rm(temporaryPath, { force: true }).catch(() => {});
-              }
+              await writeSessionIdAtomic(sessionPath, parsed.threadId, taskId);
             }
             task.finalText = finalText;
           }
@@ -728,12 +753,32 @@ export class PiTaskManager {
         } finally {
           await fs.rm(outputPath, { force: true }).catch(() => {});
         }
+      } else if (claude) {
+        try {
+          if (status === 'completed') {
+            const parsed = parseClaudeJsonOutput(task.stdout);
+            if (parsed.errorText || !parsed.completed) {
+              throw new Error(parsed.errorText || 'Claude Code exited without completing the turn');
+            }
+            const finalText = parsed.finalText.trim();
+            if (!finalText) throw new Error('Claude Code completed the turn without a final reply');
+            const { sessionPath, sessionId } = claudeSession;
+            if (sessionPath && (!sessionId || (parsed.sessionId && parsed.sessionId !== sessionId))) {
+              if (!parsed.sessionId) throw new Error('Claude Code did not report a session ID');
+              await writeSessionIdAtomic(sessionPath, parsed.sessionId, taskId);
+            }
+            task.finalText = finalText;
+          }
+        } catch (error) {
+          status = 'failed';
+          task.runError = error.message;
+        }
       }
       if (task.worktree) {
         await this.inspectWorktree(task.worktree);
       }
       await logStream.close().catch(() => {});
-      if (lease) this.codexSessionLeases.delete(lease);
+      if (lease) this.sessionLeases.delete(lease);
       task.endedAt = Date.now();
       task.status = status;
       resolveDone(task);
@@ -754,9 +799,9 @@ export class PiTaskManager {
       task_id: taskId,
       label: task.label,
       status: task.status,
-      harness: profile.harness,
+      harness,
       executable_path: executable,
-      ...(codex ? {} : { pi_path: executable }),
+      ...(harness === 'pi' ? { pi_path: executable } : {}),
       cwd: runCwd,
       worktree: worktreeInfo,
       profile,
@@ -767,8 +812,12 @@ export class PiTaskManager {
   }
 
   formatTaskSnapshot(task) {
-    const codex = task.profile.harness === 'codex';
-    const parsed = codex ? parseCodexJsonOutput(task.stdout) : parsePiJsonOutput(task.stdout);
+    const harness = task.profile.harness;
+    const parsed = harness === 'codex'
+      ? parseCodexJsonOutput(task.stdout)
+      : harness === 'claude'
+        ? parseClaudeJsonOutput(task.stdout)
+        : parsePiJsonOutput(task.stdout);
     const elapsedMs = (task.endedAt || Date.now()) - task.createdAt;
     const stderrTail = task.stderr.trim().slice(-2000);
 
@@ -777,7 +826,7 @@ export class PiTaskManager {
       label: task.label,
       prompt_preview: task.promptPreview,
       status: task.status,
-      harness: task.profile.harness,
+      harness,
       cwd: task.cwd,
       worktree: task.worktree,
       profile: task.profile,
@@ -787,7 +836,7 @@ export class PiTaskManager {
       exit_code: task.exitCode,
       json_events: parsed.jsonEvents,
       tool_calls: parsed.toolCalls,
-      result_text: (codex ? task.finalText : parsed.finalText) || '',
+      result_text: (harness === 'pi' ? parsed.finalText : task.finalText) || '',
       error_text: task.runError || parsed.errorText || (task.status === 'failed' ? stderrTail : ''),
       stderr_tail: stderrTail,
       log_path: task.logPath,

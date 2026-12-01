@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Run `/swarm_pi` in **Google Antigravity** to split a task among named workers. With **Codex** selected, Gemini plans and assigns the work, and GPT implements features, writes tests, and reviews changes through the Codex CLI. Choose **Pi** to run those workers with your configured model provider.
+Run `/swarm_pi` in **Google Antigravity** to split a task among named workers. With **Codex** or **Claude Code** selected, Gemini plans and assigns the work while GPT or Claude implements features, writes tests, and reviews changes through its CLI. Choose **Pi** to run those workers with your configured model provider.
 
 **Save Antigravity quota for coordination.** Worker execution uses the selected CLI's own credentials and provider quota. Gemini still uses Antigravity for planning, dispatch, and follow-up. Track progress, handoffs, and results on a shared board, and give parallel writers separate Git worktrees.
 
@@ -15,7 +15,7 @@ Run `/swarm_pi` in **Google Antigravity** to split a task among named workers. W
 - **Background coordination**. Dispatch through MCP, follow the workers from the Pi Swarm panel, and let board events wake the original conversation when it has work to do.
 - **Named workers and shared messages**. Workers can hand off tasks with `@mentions`. Each worker keeps its session and working directory for follow-ups. Select a worker's Subagent card in the Pi Swarm panel to inspect its brief, latest task status and elapsed time, tool calls, model, worktree, and log path when available.
 - **Git worktree isolation**. Give parallel writers separate worktrees and `swarm-pi/*` branches. Review the changes and clean up the worktrees when finished.
-- **Per-role settings**. Configure model, reasoning, and timeout for roles such as coder, verifier, and researcher. Pi exposes a tool allowlist. Codex exposes a sandbox setting.
+- **Per-role settings**. Configure model, reasoning/effort, and timeout for roles such as coder, verifier, and researcher. Pi exposes a tool allowlist, Codex exposes a sandbox setting, and Claude Code exposes a permission mode and `--allowedTools` setting.
 - **Prebuilt plugin**. The repository and release archives include the MCP server, panel, and coordinator sidecar. Antigravity starts the server directly with Node.js.
 
 ## Prerequisites
@@ -31,6 +31,13 @@ For Codex, install the CLI and sign in. The plugin reuses the CLI's authenticati
 ```bash
 npm install -g @openai/codex
 codex login
+```
+
+For Claude Code, install the CLI and sign in. The plugin reuses your Claude Code login or API credentials and uses the CLI's configured model when the model field is blank.
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+claude auth login
 ```
 
 ## Install
@@ -85,13 +92,13 @@ To remove a global installation, run the installed script with `--uninstall`.
 ## Use Pi Swarm
 
 1. If Antigravity was open during installation, refresh the `swarm-pi_pi` MCP server or restart Antigravity.
-2. Open **Pi Swarm** from the sidebar or the conversation's **+** menu. In **Model and role settings**, choose **Pi** or **Codex** under **Active harness**, set the executable path if needed, and save. Pi is the initial choice. Codex uses `read-only` by default and `workspace-write` for the built-in coder role.
+2. Open **Pi Swarm** from the sidebar or the conversation's **+** menu. In **Model and role settings**, choose **Pi**, **Codex**, or **Claude Code** under **Active harness**, set the executable path if needed, and save. Pi is the initial choice. Codex uses `read-only` by default and `workspace-write` for the built-in coder role. Claude Code uses `dontAsk` by default and `acceptEdits` for the built-in coder role (with optional `--allowedTools` rules per role or globally).
 3. Run `/swarm_pi <your task>` in the main conversation. The coordinator creates the board, names the workers, and assigns tasks.
 4. Open **Shared message board** to follow the conversation. To send a follow-up, select a worker, enter your instructions, and send them. An idle worker resumes its session immediately. A busy worker processes queued messages in order.
 
 Workers hand off work by including `SWARM_POST @worker message` in their final reply. The MCP server routes the message after the turn finishes. Repeated handoffs and chains that reach the safety limit are paused with the pending message available to the coordinator. Finish or cancel active tasks before switching harnesses. Existing boards stay readable and become available for posting again when their original harness is selected.
 
-The plugin data directory stores board history, coordinator cursors, assignment keys, task logs, Pi sessions, and Codex session IDs. Restarting the MCP server restores boards and marks unconfirmed assignments as interrupted so they can be reviewed before any follow-up. Codex stores its session transcripts in its own CLI data directory. Codex's JSONL output does not report the actual model, so the panel shows the configured model separately.
+The plugin data directory stores board history, coordinator cursors, assignment keys, task logs, Pi sessions, and Codex / Claude Code session IDs. Restarting the MCP server restores boards and marks unconfirmed assignments as interrupted so they can be reviewed before any follow-up. Codex and Claude Code store their session transcripts in their own CLI data directories. Codex's JSONL output does not report the actual model, so the panel shows the configured model separately.
 
 ### Update from the panel
 
