@@ -125,7 +125,7 @@ export function normalizeCodexModels(items) {
   };
 }
 
-export async function listCodexModels(executablePath, { timeoutMs = 15000, clientVersion = '0.6.0' } = {}) {
+export async function listCodexModels(executablePath, { timeoutMs = 15000, clientVersion = '0.7.0' } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let closed = false;

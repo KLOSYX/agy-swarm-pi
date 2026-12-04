@@ -54,11 +54,11 @@ After installation, verify that Swarm Pi is enabled and tell me how to open its 
 
 ### From a GitHub release
 
-Download the version you want from [GitHub Releases](https://github.com/KLOSYX/agy-swarm-pi/releases). This example installs v0.6.0.
+Download the version you want from [GitHub Releases](https://github.com/KLOSYX/agy-swarm-pi/releases). This example installs v0.7.0.
 
 ```bash
-curl -fsSLO https://github.com/KLOSYX/agy-swarm-pi/releases/download/v0.6.0/swarm-pi-v0.6.0.tar.gz
-tar -xzf swarm-pi-v0.6.0.tar.gz
+curl -fsSLO https://github.com/KLOSYX/agy-swarm-pi/releases/download/v0.7.0/swarm-pi-v0.7.0.tar.gz
+tar -xzf swarm-pi-v0.7.0.tar.gz
 ./swarm-pi/install.sh
 ```
 
