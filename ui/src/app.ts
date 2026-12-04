@@ -55,6 +55,7 @@ interface TaskSnapshot {
   actual_model: string | null;
   elapsed_ms: number;
   exit_code: number | null;
+  json_events?: number;
   tool_calls: string[];
   result_text: string;
   error_text: string;
@@ -145,6 +146,27 @@ interface InstalledUpdate {
   backupPath: string;
 }
 
+interface ModelInfo {
+  id: string;
+  label?: string;
+  resolvedModel?: string;
+  description?: string;
+  isDefault?: boolean;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+  raw?: string;
+}
+
+interface ModelsCache {
+  harness?: Harness;
+  updatedAt: string | null;
+  models: ModelInfo[];
+  defaultModel?: string | null;
+  defaultSupportedEfforts?: string[] | null;
+  error: string | null;
+  executablePath?: string | null;
+}
+
 interface AppState {
   pluginVersion?: string;
   language?: Language;
@@ -159,11 +181,8 @@ interface AppState {
   piStatus: { found: boolean; path: string | null; searched: string[] };
   codexStatus: AppState['piStatus'];
   claudeStatus: AppState['piStatus'];
-  modelsCache: {
-    updatedAt: string | null;
-    models: Array<{ id: string; raw: string }>;
-    error: string | null;
-  };
+  modelsCache: ModelsCache;
+  modelsByHarness?: Record<Harness, ModelsCache>;
   recentTasks: TaskSnapshot[];
   settingsPath: string;
   initialTab?: Tab | null;
@@ -226,6 +245,50 @@ let banner = '';
 let bannerKind: 'ok' | 'warn' | 'error' = 'ok';
 let newRoleName = '';
 let pollTimer: number | null = null;
+const modelLoading: Record<Harness, boolean> = { pi: false, codex: false, claude: false };
+const modelRefreshSerial: Record<Harness, number> = { pi: 0, codex: 0, claude: 0 };
+const autoProbedKeys = new Map<Harness, string>();
+
+function modelsCacheFor(current: AppState, harness: Harness): ModelsCache {
+  if (current.modelsByHarness?.[harness]) return current.modelsByHarness[harness];
+  if (current.settings.harness === harness && current.modelsCache) return current.modelsCache;
+  return {
+    harness,
+    updatedAt: null,
+    models: [],
+    defaultModel: null,
+    defaultSupportedEfforts: null,
+    error: null,
+    executablePath: null,
+  };
+}
+
+function maybeAutoLoadModels(forcePathCheck = false) {
+  if (activeTab !== 'settings' || !state || !draft) return;
+  const harness = draft.harness;
+  if (modelLoading[harness]) return;
+  const cache = modelsCacheFor(state, harness);
+  const status = harnessStatusFor(state, harness);
+  const savedPath = (harness === 'codex'
+    ? state.settings.codexPath
+    : harness === 'claude'
+      ? state.settings.claudePath
+      : state.settings.piPath).trim();
+  const targetPath = (harness === 'codex'
+    ? draft.codexPath
+    : harness === 'claude'
+      ? draft.claudePath
+      : draft.piPath).trim();
+  const probeKey = `${targetPath || 'auto'}|${status.path || ''}`;
+  if (autoProbedKeys.get(harness) === probeKey) return;
+  const shouldProbe = forcePathCheck
+    ? (Boolean(targetPath) || status.found || targetPath !== savedPath)
+    : (status.found && (!cache.updatedAt || (status.path && cache.executablePath !== status.path)));
+  if (shouldProbe) {
+    autoProbedKeys.set(harness, probeKey);
+    void refreshHarnessModels(harness, { refresh: false });
+  }
+}
 
 function useLanguage(value: Language) {
   language = value;
@@ -307,6 +370,7 @@ function applyIncomingState(nextState: AppState, resetDraft = false) {
   render();
   scheduleAutoRefresh();
   scheduleBoardRefresh();
+  maybeAutoLoadModels();
 }
 
 function escapeHtml(text: string): string {
@@ -375,6 +439,7 @@ function renderRoster(current: Board): string {
   return current.members.map((member) => {
     const name = escapeHtml(member.name);
     const model = member.latestTask?.actualModel || member.latestTask?.configuredModel || member.actualModel;
+    const modelFallback = member.status === 'working' ? labels.modelPending : labels.modelNotReported;
     const hasWorktree = member.worktree || member.worktreeTaskId || member.latestTask?.worktreeBranch
       || member.latestTask?.worktreePath || member.latestTask?.worktreeCleaned;
     const worktreeDetail = member.latestTask?.worktreeCleaned ? labels.worktreeCleaned : member.latestTask?.worktreeBranch;
@@ -385,7 +450,7 @@ function renderRoster(current: Board): string {
       <span class="member-meta"><span class="role-badge">${escapeHtml(member.role || labels.defaultRole)}</span>
         <span class="member-state ${member.status}">${labels[member.status]}</span></span>
       <span class="member-model">
-        <span class="chip model-chip" ${model ? `title="${escapeHtml(model)}"` : ''}>${escapeHtml(model || labels.modelNotReported)}</span>
+        <span class="chip model-chip" ${model ? `title="${escapeHtml(model)}"` : ''}>${escapeHtml(model || modelFallback)}</span>
         ${hasWorktree ? `<span class="worktree-indicator" title="${worktreeTitle}" role="img" aria-label="${worktreeTitle}">${icon('branch')}</span>` : ''}
       </span>
       <span class="member-counts"><span>${labels.turns(member.turns)}</span><span>${labels.queued(member.queued)}</span></span>
@@ -397,6 +462,11 @@ function renderInspector(current: Board, canPost: boolean): string {
   const member = current.members.find((item) => item.name === selectedMember);
   if (!member) return '';
   const task = member.latestTask;
+  const inspectorActualModel = task
+    ? (task.actualModel || (task.status === 'running'
+        ? (task.toolCalls?.length ? labels.modelPending : labels.starting)
+        : labels.modelNotReported))
+    : member.actualModel;
   const location = [
     metadata(labels.workspace, member.cwd),
     metadata(labels.worktreeBranch, task?.worktreeBranch),
@@ -407,7 +477,7 @@ function renderInspector(current: Board, canPost: boolean): string {
     metadata(labels.taskId, task?.taskId || member.taskId),
     metadata(labels.elapsed, task?.elapsedMs == null ? '' : formatDuration(task.elapsedMs)),
     metadata(labels.configuredModel, task?.configuredModel),
-    metadata(labels.actualModel, task ? task.actualModel : member.actualModel),
+    metadata(labels.actualModel, inspectorActualModel),
   ].join('');
   const name = escapeHtml(member.name);
   return `<details class="card inspector-card" data-disclosure="worker-${name}" open>
@@ -786,7 +856,10 @@ function renderTaskCard(task: TaskSnapshot): string {
   const id = escapeHtml(task.task_id);
   const harness = harnessName[task.harness];
   const configuredModel = task.profile.model || labels.harnessDefault(harness);
-  const actualModel = task.actual_model || (task.status === 'running' ? labels.starting : labels.modelNotReported);
+  const actualModel = task.actual_model
+    || (task.status === 'running'
+      ? ((task.json_events ?? 0) > 0 ? labels.modelPending : labels.starting)
+      : labels.modelNotReported);
   const worktree = task.worktree?.enabled ? task.worktree : null;
   const disabled = busy ? 'disabled' : '';
   return `<article class="task-card ${task.status}">
@@ -821,22 +894,399 @@ function renderTaskCard(task: TaskSnapshot): string {
   </article>`;
 }
 
-function renderCodexFields(current: AppState, profile: Profile, roleName?: string): string {
+function modelPlaceholder(current: AppState, currentDraft: Settings, harness: Harness, roleName?: string): string {
+  const cache = modelsCacheFor(current, harness);
+  if (roleName) {
+    const globalModel = harness === 'codex'
+      ? currentDraft.default.codexModel.trim()
+      : harness === 'claude'
+        ? currentDraft.default.claudeModel.trim()
+        : currentDraft.default.model.trim();
+    return globalModel ? labels.inheritDefaultWithModel(globalModel) : labels.inheritDefault;
+  }
+  if (cache.defaultModel) return labels.cliDefaultWithModel(cache.defaultModel);
+  return harness === 'pi' ? labels.exampleModel : labels.cliDefault;
+}
+
+function renderModelCombobox({
+  id,
+  value,
+  placeholder,
+  harness,
+  attrs,
+  roleName,
+}: {
+  id: string;
+  value: string;
+  placeholder: string;
+  harness: Harness;
+  attrs: string;
+  roleName?: string;
+}): string {
+  return `<div class="model-combobox" data-combobox-harness="${harness}" ${roleName ? `data-combobox-role="${escapeHtml(roleName)}"` : ''} data-open="false">
+    <div class="combobox-input-wrap">
+      <input id="${id}" type="text" role="combobox" autocomplete="off"
+        aria-autocomplete="list" aria-expanded="false" aria-controls="${id}-listbox"
+        ${attrs} value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" />
+      <button type="button" class="combobox-toggle" tabindex="-1" aria-label="${labels.toggleModelList}">${icon('chevron')}</button>
+    </div>
+    <ul id="${id}-listbox" class="combobox-menu" role="listbox" hidden></ul>
+  </div>`;
+}
+
+function resolveSupportedEfforts(
+  current: AppState,
+  currentDraft: Settings,
+  harness: Harness,
+  roleName?: string,
+): string[] | null {
+  if (harness !== 'codex' && harness !== 'claude') return null;
+  const cache = modelsCacheFor(current, harness);
+  const globalModel = harness === 'codex'
+    ? currentDraft.default.codexModel.trim()
+    : currentDraft.default.claudeModel.trim();
+  const roleModel = roleName
+    ? (harness === 'codex'
+        ? (currentDraft.roles[roleName]?.codexModel || '').trim()
+        : (currentDraft.roles[roleName]?.claudeModel || '').trim())
+    : '';
+  const effectiveModel = roleName ? (roleModel || globalModel) : globalModel;
+
+  if (effectiveModel) {
+    const match = cache.models.find(
+      (m) => m.id === effectiveModel || m.resolvedModel === effectiveModel,
+    );
+    return match?.supportedEfforts?.length ? match.supportedEfforts : null;
+  }
+
+  if (cache.defaultSupportedEfforts?.length) return cache.defaultSupportedEfforts;
+  if (cache.defaultModel) {
+    const match = cache.models.find(
+      (m) => m.id === cache.defaultModel || m.resolvedModel === cache.defaultModel,
+    );
+    if (match?.supportedEfforts?.length) return match.supportedEfforts;
+  }
+  return null;
+}
+
+function renderEffortOptions(
+  allLevels: string[],
+  supportedEfforts: string[] | null,
+  selectedValue: string,
+  fallbackLabel: string,
+): string {
+  const opts = [`<option value="" ${selectedValue === '' ? 'selected' : ''}>${escapeHtml(fallbackLabel)}</option>`];
+  const allowed = supportedEfforts?.length
+    ? [
+        ...allLevels.filter((level) => supportedEfforts.includes(level)),
+        ...supportedEfforts.filter((level) => !allLevels.includes(level)),
+      ]
+    : allLevels;
+  for (const level of allowed) {
+    opts.push(
+      `<option value="${escapeHtml(level)}" ${selectedValue === level ? 'selected' : ''}>${escapeHtml(thinkingLabel(language, level))}</option>`,
+    );
+  }
+  if (selectedValue && !allowed.includes(selectedValue)) {
+    const label = supportedEfforts?.length
+      ? labels.unsupportedEffort(thinkingLabel(language, selectedValue))
+      : thinkingLabel(language, selectedValue);
+    opts.push(
+      `<option value="${escapeHtml(selectedValue)}" selected>${escapeHtml(label)}</option>`,
+    );
+  }
+  return opts.join('');
+}
+
+function syncEffortSelectsForHarness(harness: Harness) {
+  if (!state || !draft || (harness !== 'codex' && harness !== 'claude')) return;
+  const field = harness === 'codex' ? 'codexThinking' : 'claudeThinking';
+  const allLevels = harness === 'codex' ? state.codexThinkingLevels : state.claudeThinkingLevels;
+
+  const defSelect = root.querySelector<HTMLSelectElement>(
+    harness === 'codex' ? '[data-codex-default="codexThinking"]' : '[data-claude-default="claudeThinking"]',
+  );
+  if (defSelect) {
+    const selected = draft.default[field] || '';
+    const supported = resolveSupportedEfforts(state, draft, harness);
+    defSelect.innerHTML = renderEffortOptions(allLevels, supported, selected, labels.cliDefault);
+    defSelect.value = selected;
+  }
+
+  root.querySelectorAll<HTMLSelectElement>(`select[data-role-field="${field}"]`).forEach((sel) => {
+    const roleName = sel.dataset.roleName;
+    if (!roleName || !draft?.roles[roleName]) return;
+    const selected = draft.roles[roleName][field] || '';
+    const supported = resolveSupportedEfforts(state!, draft!, harness, roleName);
+    sel.innerHTML = renderEffortOptions(allLevels, supported, selected, labels.inheritDefault);
+    sel.value = selected;
+  });
+}
+
+function populateComboboxMenu(container: HTMLElement, filterQuery: string) {
+  if (!state || !draft) return;
+  const harness = container.dataset.comboboxHarness as Harness | undefined;
+  if (!harness) return;
+  const roleName = container.dataset.comboboxRole;
+  const input = container.querySelector<HTMLInputElement>('input[role="combobox"]');
+  const menu = container.querySelector<HTMLUListElement>('.combobox-menu');
+  if (!input || !menu) return;
+
+  const cache = modelsCacheFor(state, harness);
+  const currentVal = input.value;
+  const q = filterQuery.trim().toLowerCase();
+  const emptyLabel = modelPlaceholder(state, draft, harness, roleName || undefined);
+  const showEmptyOption = !q
+    || emptyLabel.toLowerCase().includes(q)
+    || Boolean(cache.defaultModel && cache.defaultModel.toLowerCase().includes(q));
+
+  const items: string[] = [];
+  if (showEmptyOption) {
+    items.push(
+      `<li role="option" class="combobox-option" data-option-value="" aria-selected="${currentVal === ''}">` +
+      `<span class="combobox-option-head"><span>${escapeHtml(emptyLabel)}</span></span></li>`,
+    );
+  }
+
+  const filtered = q
+    ? cache.models.filter((m) =>
+        [m.id, m.label, m.resolvedModel, m.description].some((field) => field && field.toLowerCase().includes(q)))
+    : cache.models;
+
+  for (const model of filtered) {
+    const metaParts: string[] = [];
+    if (model.label && model.label !== model.id) metaParts.push(model.label);
+    if (model.resolvedModel && model.resolvedModel !== model.id) metaParts.push(`→ ${model.resolvedModel}`);
+    const meta = metaParts.join(' · ');
+    items.push(
+      `<li role="option" class="combobox-option" data-option-value="${escapeHtml(model.id)}" aria-selected="${currentVal === model.id}" title="${escapeHtml(model.description || model.id)}">` +
+      `<span class="combobox-option-head"><span class="combobox-option-id mono">${escapeHtml(model.id)}</span>` +
+      `${model.isDefault ? `<span class="combobox-badge">${escapeHtml(labels.defaultBadge)}</span>` : ''}</span>` +
+      `${meta ? `<span class="combobox-option-meta">${escapeHtml(meta)}</span>` : ''}</li>`,
+    );
+  }
+
+  if (cache.models.length === 0) {
+    const emptyHint = modelLoading[harness]
+      ? labels.loadingModels
+      : cache.error
+        ? `${labels.modelRefresh} · ${cache.error}`
+        : labels.modelListEmpty;
+    items.push(`<li class="combobox-empty" role="presentation">${escapeHtml(emptyHint)}</li>`);
+  } else if (filtered.length === 0 && q) {
+    items.push(`<li class="combobox-empty" role="presentation">${escapeHtml(labels.noMatchingModels)}</li>`);
+  }
+
+  menu.innerHTML = items.join('');
+}
+
+function closeCombobox(container: HTMLElement) {
+  container.dataset.open = 'false';
+  container.dataset.filterActive = 'false';
+  const input = container.querySelector<HTMLInputElement>('input[role="combobox"]');
+  const menu = container.querySelector<HTMLUListElement>('.combobox-menu');
+  input?.setAttribute('aria-expanded', 'false');
+  if (menu) menu.hidden = true;
+}
+
+function closeAllComboboxes(except?: HTMLElement | null) {
+  root.querySelectorAll<HTMLElement>('.model-combobox[data-open="true"]').forEach((box) => {
+    if (box !== except) closeCombobox(box);
+  });
+}
+
+function openCombobox(container: HTMLElement, useInputFilter = false) {
+  closeAllComboboxes(container);
+  const input = container.querySelector<HTMLInputElement>('input[role="combobox"]');
+  const menu = container.querySelector<HTMLUListElement>('.combobox-menu');
+  if (!input || !menu) return;
+  container.dataset.open = 'true';
+  container.dataset.filterActive = useInputFilter ? 'true' : 'false';
+  input.setAttribute('aria-expanded', 'true');
+  populateComboboxMenu(container, useInputFilter ? input.value : '');
+  menu.hidden = false;
+}
+
+function applyModelInputChange(input: HTMLInputElement) {
+  if (!draft) return;
+  const combobox = input.closest<HTMLElement>('.model-combobox');
+  const harness = (combobox?.dataset.comboboxHarness as Harness | undefined) || draft.harness;
+  const roleName = input.dataset.roleName;
+  const roleField = input.dataset.roleField;
+  const codexDefault = input.dataset.codexDefault as 'codexModel' | undefined;
+  const claudeDefault = input.dataset.claudeDefault as 'claudeModel' | undefined;
+
+  if (roleName && roleField && draft.roles[roleName]) {
+    (draft.roles[roleName] as Record<string, unknown>)[roleField] = input.value;
+  } else if (codexDefault) {
+    draft.default[codexDefault] = input.value;
+  } else if (claudeDefault) {
+    draft.default[claudeDefault] = input.value;
+  } else if (input.id === 'def-model') {
+    draft.default.model = input.value;
+  }
+  markDirty();
+
+  if (!roleName && state) {
+    root.querySelectorAll<HTMLElement>('.model-combobox[data-combobox-role]').forEach((box) => {
+      const role = box.dataset.comboboxRole;
+      const boxHarness = box.dataset.comboboxHarness as Harness | undefined;
+      const roleInput = box.querySelector<HTMLInputElement>('input[role="combobox"]');
+      if (role && boxHarness && roleInput) {
+        roleInput.placeholder = modelPlaceholder(state!, draft!, boxHarness, role);
+      }
+    });
+  }
+  syncEffortSelectsForHarness(harness);
+}
+
+function modelStatusText(current: AppState, harness: Harness): string {
+  const cache = modelsCacheFor(current, harness);
+  if (modelLoading[harness]) return labels.loadingModels;
+  if (cache.models.length > 0) return labels.modelsCount(cache.models.length);
+  return '';
+}
+
+function updateModelUiInPlace(targetHarness: Harness) {
+  if (!state || !draft) return;
+  if (activeTab === 'settings' && draft.harness === targetHarness) {
+    const cache = modelsCacheFor(state, targetHarness);
+    const statusEl = document.getElementById('settings-model-status');
+    if (statusEl) statusEl.textContent = modelStatusText(state, targetHarness);
+    const inlineBtn = document.getElementById('btn-refresh-models-inline') as HTMLButtonElement | null;
+    if (inlineBtn) {
+      inlineBtn.disabled = modelLoading[targetHarness] || busy;
+      inlineBtn.textContent = modelLoading[targetHarness] ? labels.loadingModels : labels.refreshModels;
+    }
+    const errEl = document.getElementById('settings-model-error');
+    if (errEl) {
+      if (cache.error) {
+        errEl.textContent = `${labels.modelRefresh} · ${cache.error}`;
+        errEl.hidden = false;
+      } else {
+        errEl.textContent = '';
+        errEl.hidden = true;
+      }
+    }
+    root.querySelectorAll<HTMLElement>(`.model-combobox[data-combobox-harness="${targetHarness}"]`).forEach((box) => {
+      const input = box.querySelector<HTMLInputElement>('input[role="combobox"]');
+      const role = box.dataset.comboboxRole;
+      if (input) {
+        input.placeholder = modelPlaceholder(state!, draft!, targetHarness, role || undefined);
+      }
+      if (box.dataset.open === 'true') {
+        populateComboboxMenu(box, box.dataset.filterActive === 'true' && input ? input.value : '');
+      }
+    });
+    syncEffortSelectsForHarness(targetHarness);
+  }
+  const drawer = document.getElementById('runtime-drawer');
+  if (drawer && state.settings.harness === targetHarness) {
+    const drawerBtn = document.getElementById('btn-refresh-models') as HTMLButtonElement | null;
+    if (drawerBtn) {
+      const detectLabel = targetHarness === 'codex'
+        ? labels.detectCodex
+        : targetHarness === 'claude'
+          ? labels.detectClaude
+          : labels.detectPi;
+      drawerBtn.disabled = busy || modelLoading[targetHarness];
+      drawerBtn.textContent = (busy || modelLoading[targetHarness]) ? labels.checkingHarness : detectLabel;
+    }
+    const drawerModelNote = document.getElementById('runtime-drawer-model-status');
+    if (drawerModelNote) {
+      const drawerCache = modelsCacheFor(state, targetHarness);
+      if (drawerCache.error) {
+        drawerModelNote.className = 'callout is-warning';
+        drawerModelNote.textContent = `${labels.modelRefresh} · ${drawerCache.error}`;
+        drawerModelNote.hidden = false;
+      } else if (drawerCache.models.length) {
+        drawerModelNote.className = 'hint';
+        drawerModelNote.textContent = labels.cachedModels(drawerCache.models.length);
+        drawerModelNote.hidden = false;
+      } else {
+        drawerModelNote.textContent = '';
+        drawerModelNote.hidden = true;
+      }
+    }
+  }
+}
+
+async function refreshHarnessModels(targetHarness: Harness, { refresh = true, fromDrawer = false } = {}) {
+  if (modelLoading[targetHarness]) return;
+  const pathSetting = draft
+    ? (targetHarness === 'codex' ? draft.codexPath : targetHarness === 'claude' ? draft.claudePath : draft.piPath)
+    : undefined;
+  const executablePath = fromDrawer ? undefined : (pathSetting?.trim() || 'auto');
+  const serial = ++modelRefreshSerial[targetHarness];
+  modelLoading[targetHarness] = true;
+  if (fromDrawer) {
+    busy = true;
+    banner = '';
+  }
+  updateModelUiInPlace(targetHarness);
+  if (fromDrawer) render();
+
+  try {
+    const res = await app.callServerTool({
+      name: 'app_refresh_models',
+      arguments: {
+        harness: targetHarness,
+        refresh,
+        ...(executablePath ? { executablePath } : {}),
+      },
+    });
+    if (serial !== modelRefreshSerial[targetHarness]) return;
+    if (res.isError) throw new Error(res.content.map((item) => 'text' in item ? item.text : '').join(' '));
+    if (res.structuredContent && state) {
+      const next = res.structuredContent as unknown as AppState;
+      state.piStatus = next.piStatus;
+      state.codexStatus = next.codexStatus;
+      state.claudeStatus = next.claudeStatus;
+      state.modelsByHarness = next.modelsByHarness;
+      state.modelsCache = next.modelsCache;
+    }
+  } catch (err) {
+    if (serial === modelRefreshSerial[targetHarness]) {
+      setBanner(err instanceof Error ? err.message : String(err), 'error');
+    }
+  } finally {
+    if (serial === modelRefreshSerial[targetHarness]) {
+      modelLoading[targetHarness] = false;
+      if (fromDrawer) busy = false;
+      const focusedInSettings = activeTab === 'settings'
+        && document.activeElement instanceof HTMLElement
+        && document.activeElement.matches('input, select, textarea');
+      if (focusedInSettings && !fromDrawer) {
+        updateModelUiInPlace(targetHarness);
+      } else {
+        render();
+      }
+    }
+  }
+}
+
+function renderCodexFields(current: AppState, currentDraft: Settings, profile: Profile, roleName?: string): string {
   const scope = (field: 'codexModel' | 'codexThinking' | 'codexSandbox') =>
     roleName ? `data-role-field="${field}" data-role-name="${escapeHtml(roleName)}"` : `data-codex-default="${field}"`;
   const fallback = roleName ? labels.inheritDefault : labels.cliDefault;
   const id = roleName ? `role-${escapeHtml(roleName)}` : 'def';
+  const supportedEfforts = resolveSupportedEfforts(current, currentDraft, 'codex', roleName);
   return `
     <div class="field">
       <label for="${id}-codex-model">${labels.codexModel}</label>
-      <input id="${id}-codex-model" type="text" ${scope('codexModel')} value="${escapeHtml(profile.codexModel)}" placeholder="${fallback}" />
+      ${renderModelCombobox({
+        id: `${id}-codex-model`,
+        value: profile.codexModel,
+        placeholder: modelPlaceholder(current, currentDraft, 'codex', roleName),
+        harness: 'codex',
+        attrs: scope('codexModel'),
+        roleName,
+      })}
     </div>
     <div class="field">
       <label for="${id}-codex-thinking">${labels.codexThinking}</label>
       <select id="${id}-codex-thinking" ${scope('codexThinking')}>
-        <option value="">${fallback}</option>
-        ${current.codexThinkingLevels.map((level) =>
-          `<option value="${level}" ${profile.codexThinking === level ? 'selected' : ''}>${escapeHtml(thinkingLabel(language, level))}</option>`).join('')}
+        ${renderEffortOptions(current.codexThinkingLevels, supportedEfforts, profile.codexThinking, fallback)}
       </select>
     </div>
     <div class="field">
@@ -849,22 +1299,28 @@ function renderCodexFields(current: AppState, profile: Profile, roleName?: strin
     </div>`;
 }
 
-function renderClaudeFields(current: AppState, profile: Profile, roleName?: string): string {
+function renderClaudeFields(current: AppState, currentDraft: Settings, profile: Profile, roleName?: string): string {
   const scope = (field: 'claudeModel' | 'claudeThinking' | 'claudePermissionMode' | 'claudeAllowedTools') =>
     roleName ? `data-role-field="${field}" data-role-name="${escapeHtml(roleName)}"` : `data-claude-default="${field}"`;
   const fallback = roleName ? labels.inheritDefault : labels.cliDefault;
   const id = roleName ? `role-${escapeHtml(roleName)}` : 'def';
+  const supportedEfforts = resolveSupportedEfforts(current, currentDraft, 'claude', roleName);
   return `
     <div class="field">
       <label for="${id}-claude-model">${labels.claudeModel}</label>
-      <input id="${id}-claude-model" type="text" ${scope('claudeModel')} value="${escapeHtml(profile.claudeModel || '')}" placeholder="${fallback}" />
+      ${renderModelCombobox({
+        id: `${id}-claude-model`,
+        value: profile.claudeModel || '',
+        placeholder: modelPlaceholder(current, currentDraft, 'claude', roleName),
+        harness: 'claude',
+        attrs: scope('claudeModel'),
+        roleName,
+      })}
     </div>
     <div class="field">
       <label for="${id}-claude-thinking">${labels.claudeThinking}</label>
       <select id="${id}-claude-thinking" ${scope('claudeThinking')}>
-        <option value="">${fallback}</option>
-        ${current.claudeThinkingLevels.map((level) =>
-          `<option value="${level}" ${profile.claudeThinking === level ? 'selected' : ''}>${escapeHtml(thinkingLabel(language, level))}</option>`).join('')}
+        ${renderEffortOptions(current.claudeThinkingLevels, supportedEfforts, profile.claudeThinking, fallback)}
       </select>
     </div>
     <div class="field">
@@ -1025,29 +1481,41 @@ async function runUpdate(action: 'checking' | 'installing') {
 }
 
 function renderSettingsTab(current: AppState, currentDraft: Settings): string {
-  const models = current.modelsCache.models || [];
   const roleEntries = Object.entries(currentDraft.roles || {});
   const harness = currentDraft.harness;
+  const cache = modelsCacheFor(current, harness);
+  const loading = modelLoading[harness];
 
   return `
-    <datalist id="pi-models-datalist">
-      ${models.map((m) => `<option value="${escapeHtml(m.id)}"></option>`).join('')}
-    </datalist>
-
     <h2>${labels.settings}</h2>
     ${renderHarnessPicker(current, currentDraft)}
     ${renderUpdates(current)}
     <section class="card settings-card">
-      <h2>${labels.globalDefaults}</h2>
+      <div class="card-header">
+        <h2>${labels.globalDefaults}</h2>
+        <div class="model-toolbar">
+          <span id="settings-model-status" class="hint">${escapeHtml(modelStatusText(current, harness))}</span>
+          <button id="btn-refresh-models-inline" type="button" class="btn sm" ${loading || busy ? 'disabled' : ''}>
+            ${loading ? labels.loadingModels : labels.refreshModels}
+          </button>
+        </div>
+      </div>
+      <p id="settings-model-error" class="callout is-warning" role="status" ${cache.error ? '' : 'hidden'}>${cache.error ? `${labels.modelRefresh} · ${escapeHtml(cache.error)}` : ''}</p>
       <div class="grid-2">
       ${harness === 'codex'
-        ? renderCodexFields(current, currentDraft.default)
+        ? renderCodexFields(current, currentDraft, currentDraft.default)
         : harness === 'claude'
-          ? renderClaudeFields(current, currentDraft.default)
+          ? renderClaudeFields(current, currentDraft, currentDraft.default)
           : `
         <div class="field">
           <label for="def-model">${labels.defaultModel}</label>
-          <input id="def-model" type="text" list="pi-models-datalist" value="${escapeHtml(currentDraft.default.model)}" placeholder="${labels.exampleModel}" />
+          ${renderModelCombobox({
+            id: 'def-model',
+            value: currentDraft.default.model,
+            placeholder: modelPlaceholder(current, currentDraft, 'pi'),
+            harness: 'pi',
+            attrs: '',
+          })}
         </div>
       <div class="field">
         <span id="def-thinking-label">${labels.defaultThinking}</span>
@@ -1088,13 +1556,20 @@ function renderSettingsTab(current: AppState, currentDraft: Settings): string {
           </div>
           <div class="grid-2">
             ${harness === 'codex'
-              ? renderCodexFields(current, role, roleName)
+              ? renderCodexFields(current, currentDraft, role, roleName)
               : harness === 'claude'
-                ? renderClaudeFields(current, role, roleName)
+                ? renderClaudeFields(current, currentDraft, role, roleName)
                 : `
             <div class="field">
               <label for="role-${escapeHtml(roleName)}-model">${labels.roleModel}</label>
-              <input id="role-${escapeHtml(roleName)}-model" type="text" list="pi-models-datalist" data-role-field="model" data-role-name="${escapeHtml(roleName)}" value="${escapeHtml(role.model || '')}" placeholder="${labels.inheritDefault}" />
+              ${renderModelCombobox({
+                id: `role-${escapeHtml(roleName)}-model`,
+                value: role.model || '',
+                placeholder: modelPlaceholder(current, currentDraft, 'pi', roleName),
+                harness: 'pi',
+                attrs: `data-role-field="model" data-role-name="${escapeHtml(roleName)}"`,
+                roleName,
+              })}
             </div>
             <div class="field">
               <label for="role-${escapeHtml(roleName)}-thinking">${labels.roleThinking}</label>
@@ -1130,9 +1605,10 @@ function renderSettingsTab(current: AppState, currentDraft: Settings): string {
 
 function renderHeader(current: AppState): string {
   const harness = current.settings.harness;
-  const isPi = harness === 'pi';
   const activeHarness = harnessName[harness];
   const status = harnessStatusFor(current, harness);
+  const drawerCache = modelsCacheFor(current, harness);
+  const loading = busy || modelLoading[harness];
   const detectLabel = harness === 'codex'
     ? labels.detectCodex
     : harness === 'claude'
@@ -1156,8 +1632,8 @@ function renderHeader(current: AppState): string {
     <section id="runtime-drawer" class="card runtime-drawer" ${runtimeOpen ? '' : 'hidden'} aria-label="${labels.environment}">
       <div class="card-header">
         <h2 class="card-title">${labels.environment}</h2>
-        <button id="btn-refresh-models" class="btn sm" type="button" ${busy ? 'disabled' : ''}>
-          ${busy ? labels.checkingHarness : detectLabel}
+        <button id="btn-refresh-models" class="btn sm" type="button" ${loading ? 'disabled' : ''}>
+          ${loading ? labels.checkingHarness : detectLabel}
         </button>
       </div>
       <dl class="metadata runtime-metadata">
@@ -1165,8 +1641,11 @@ function renderHeader(current: AppState): string {
         ${metadata(labels.settingsFile, current.settingsPath)}
       </dl>
       ${status.found ? '' : `<p class="callout is-warning">${installHint}</p>`}
-      ${isPi && current.modelsCache.error ? `<p class="callout is-warning">${labels.modelRefresh} · ${escapeHtml(current.modelsCache.error)}</p>`
-        : isPi && current.modelsCache.models.length ? `<p class="hint">${labels.cachedModels(current.modelsCache.models.length)}</p>` : ''}
+      ${drawerCache.error
+        ? `<p id="runtime-drawer-model-status" class="callout is-warning">${labels.modelRefresh} · ${escapeHtml(drawerCache.error)}</p>`
+        : drawerCache.models.length
+          ? `<p id="runtime-drawer-model-status" class="hint">${labels.cachedModels(drawerCache.models.length)}</p>`
+          : `<p id="runtime-drawer-model-status" class="hint" hidden></p>`}
     </section>
     <div class="navigation">
       <nav class="tabs" aria-label="${labels.tabs}">
@@ -1394,6 +1873,130 @@ root.addEventListener('click', (event) => {
   }
 });
 
+function setComboboxActiveOption(menu: HTMLElement, nextIndex: number) {
+  const options = Array.from(menu.querySelectorAll<HTMLElement>('.combobox-option'));
+  if (!options.length) return;
+  const clamped = ((nextIndex % options.length) + options.length) % options.length;
+  options.forEach((opt, idx) => {
+    opt.classList.toggle('is-active', idx === clamped);
+  });
+  options[clamped].scrollIntoView({ block: 'nearest' });
+}
+
+root.addEventListener('click', (event) => {
+  if (!(event.target instanceof HTMLInputElement)) return;
+  if (event.target.getAttribute('role') !== 'combobox') return;
+  const box = event.target.closest<HTMLElement>('.model-combobox');
+  if (box && box.dataset.open !== 'true') {
+    openCombobox(box, false);
+  }
+});
+
+root.addEventListener('focusin', (event) => {
+  if (!(event.target instanceof HTMLInputElement)) return;
+  if (event.target.getAttribute('role') !== 'combobox') return;
+  const box = event.target.closest<HTMLElement>('.model-combobox');
+  if (box && box.dataset.open !== 'true') {
+    openCombobox(box, false);
+  }
+});
+
+root.addEventListener('mousedown', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const option = event.target.closest<HTMLElement>('.combobox-option');
+  if (option) {
+    event.preventDefault();
+    const box = option.closest<HTMLElement>('.model-combobox');
+    const input = box?.querySelector<HTMLInputElement>('input[role="combobox"]');
+    if (box && input) {
+      input.value = option.dataset.optionValue ?? '';
+      applyModelInputChange(input);
+      closeCombobox(box);
+      input.focus();
+    }
+    return;
+  }
+  const toggle = event.target.closest<HTMLButtonElement>('.combobox-toggle');
+  if (toggle) {
+    event.preventDefault();
+    const box = toggle.closest<HTMLElement>('.model-combobox');
+    const input = box?.querySelector<HTMLInputElement>('input[role="combobox"]');
+    if (box && input) {
+      if (box.dataset.open === 'true') {
+        closeCombobox(box);
+      } else {
+        openCombobox(box, false);
+        input.focus();
+      }
+    }
+  }
+});
+
+root.addEventListener('input', (event) => {
+  if (!(event.target instanceof HTMLInputElement)) return;
+  if (event.target.getAttribute('role') !== 'combobox') return;
+  const box = event.target.closest<HTMLElement>('.model-combobox');
+  applyModelInputChange(event.target);
+  if (box) openCombobox(box, true);
+});
+
+root.addEventListener('keydown', (event) => {
+  if (!(event.target instanceof HTMLInputElement)) return;
+  if (event.target.getAttribute('role') !== 'combobox') return;
+  const box = event.target.closest<HTMLElement>('.model-combobox');
+  const menu = box?.querySelector<HTMLElement>('.combobox-menu');
+  if (!box || !menu) return;
+
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (box.dataset.open !== 'true') {
+      openCombobox(box, false);
+    }
+    const options = Array.from(menu.querySelectorAll<HTMLElement>('.combobox-option'));
+    if (!options.length) return;
+    const activeIdx = options.findIndex((opt) => opt.classList.contains('is-active'));
+    const selectedIdx = options.findIndex((opt) => opt.getAttribute('aria-selected') === 'true');
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    const baseIdx = activeIdx >= 0 ? activeIdx : selectedIdx;
+    const nextIdx = baseIdx >= 0 ? baseIdx + delta : (event.key === 'ArrowDown' ? 0 : options.length - 1);
+    setComboboxActiveOption(menu, nextIdx);
+    return;
+  }
+
+  if (event.key === 'Enter' && box.dataset.open === 'true') {
+    const active = menu.querySelector<HTMLElement>('.combobox-option.is-active');
+    if (active) {
+      event.preventDefault();
+      event.target.value = active.dataset.optionValue ?? '';
+      applyModelInputChange(event.target);
+    }
+    closeCombobox(box);
+    return;
+  }
+
+  if (event.key === 'Escape' && box.dataset.open === 'true') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeCombobox(box);
+  }
+});
+
+root.addEventListener('focusout', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const box = event.target.closest<HTMLElement>('.model-combobox');
+  if (!box) return;
+  const nextTarget = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+  if (!nextTarget || !box.contains(nextTarget)) {
+    closeCombobox(box);
+  }
+});
+
+document.addEventListener('pointerdown', (event) => {
+  if (!(event.target instanceof Element) || !event.target.closest('.model-combobox')) {
+    closeAllComboboxes();
+  }
+});
+
 function bindEvents() {
   document.getElementById('check-updates')?.addEventListener('click', () => void runUpdate('checking'));
   document.getElementById('confirm-update')?.addEventListener('click', () => {
@@ -1501,32 +2104,16 @@ function bindEvents() {
         root.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus({ preventScroll: true });
         if (next === 'tasks') void refreshTasks();
         else if (next === 'board') void refreshBoard();
+        else if (next === 'settings') maybeAutoLoadModels();
         scheduleAutoRefresh();
         scheduleBoardRefresh();
       }
     });
   });
 
-  document.getElementById('btn-refresh-models')?.addEventListener('click', async () => {
-    if (busy) return;
-    busy = true;
-    banner = '';
-    render();
-    try {
-      const res = await app.callServerTool({
-        name: 'app_refresh_models',
-        arguments: {},
-      });
-      if (res.isError) throw new Error(res.content.map((item) => 'text' in item ? item.text : '').join(' '));
-      if (res.structuredContent) {
-        applyIncomingState(res.structuredContent as unknown as AppState, false);
-      }
-    } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      busy = false;
-      render();
-    }
+  document.getElementById('btn-refresh-models')?.addEventListener('click', () => {
+    if (!state || busy) return;
+    void refreshHarnessModels(state.settings.harness, { refresh: true, fromDrawer: true });
   });
 
   document.getElementById('btn-refresh-tasks')?.addEventListener('click', refreshTasks);
@@ -1585,10 +2172,14 @@ function bindEvents() {
 
   const harnessSelect = document.getElementById('harness') as HTMLSelectElement | null;
   const harnessPathInput = document.getElementById('harness-path') as HTMLInputElement | null;
-  const defModelInput = document.getElementById('def-model') as HTMLInputElement | null;
   const defToolsInput = document.getElementById('def-tools') as HTMLInputElement | null;
   const defTimeoutInput = document.getElementById('def-timeout') as HTMLInputElement | null;
   const newRoleInput = document.getElementById('new-role-name') as HTMLInputElement | null;
+
+  document.getElementById('btn-refresh-models-inline')?.addEventListener('click', () => {
+    if (!draft || busy) return;
+    void refreshHarnessModels(draft.harness, { refresh: true });
+  });
 
   harnessSelect?.addEventListener('change', () => {
     if (!draft) return;
@@ -1600,6 +2191,7 @@ function bindEvents() {
     dirty = true;
     render();
     root.querySelector<HTMLButtonElement>(`[data-harness="${draft.harness}"]`)?.focus({ preventScroll: true });
+    maybeAutoLoadModels();
   });
   root.querySelectorAll<HTMLButtonElement>('[data-harness]').forEach((button) => {
     button.addEventListener('click', () => {
@@ -1617,7 +2209,11 @@ function bindEvents() {
       markDirty();
     }
   });
+  harnessPathInput?.addEventListener('change', () => {
+    if (draft) maybeAutoLoadModels(true);
+  });
   document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-codex-default]').forEach((el) => {
+    if (el.getAttribute('role') === 'combobox') return;
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       if (!draft) return;
       const field = el.dataset.codexDefault as 'codexModel' | 'codexThinking' | 'codexSandbox';
@@ -1626,18 +2222,13 @@ function bindEvents() {
     });
   });
   document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-claude-default]').forEach((el) => {
+    if (el.getAttribute('role') === 'combobox') return;
     el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
       if (!draft) return;
       const field = el.dataset.claudeDefault as 'claudeModel' | 'claudeThinking' | 'claudePermissionMode' | 'claudeAllowedTools';
       draft.default[field] = el.value;
       markDirty();
     });
-  });
-  defModelInput?.addEventListener('input', () => {
-    if (draft) {
-      draft.default.model = defModelInput.value;
-      markDirty();
-    }
   });
   defToolsInput?.addEventListener('input', () => {
     if (draft) {
@@ -1669,6 +2260,7 @@ function bindEvents() {
   document
     .querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-role-field]')
     .forEach((el) => {
+      if (el.getAttribute('role') === 'combobox') return;
       const eventName = el.tagName === 'SELECT' ? 'change' : 'input';
       el.addEventListener(eventName, () => {
         if (!draft) return;

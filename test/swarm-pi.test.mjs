@@ -20,8 +20,20 @@ import {
   parsePiJsonOutput,
 } from '../src/pi-runner.mjs';
 import { createSwarmPiServer } from '../src/server.mjs';
-import { buildCodexArgs, parseCodexJsonOutput } from '../src/codex-runner.mjs';
-import { buildClaudeArgs, parseClaudeJsonOutput } from '../src/claude-runner.mjs';
+import {
+  buildCodexArgs,
+  findCodexRolloutPath,
+  listCodexModels,
+  normalizeCodexModels,
+  parseCodexJsonOutput,
+  readCodexRolloutModel,
+} from '../src/codex-runner.mjs';
+import {
+  buildClaudeArgs,
+  listClaudeModels,
+  normalizeClaudeModels,
+  parseClaudeJsonOutput,
+} from '../src/claude-runner.mjs';
 
 async function withTempDir(fn) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'swarm-pi-test-'));
@@ -189,7 +201,13 @@ test('only the panel selects a harness, active work blocks switches, and old boa
       assert.match(refused.content[0].text, /This swarm uses pi/);
       assert.equal((await call('pi_create_swarm', boardArgs)).structuredContent.harness, 'codex');
       assert.deepEqual((await call('app_read_board')).structuredContent.boards.map(({ harness }) => harness), ['codex', 'pi']);
-      assert.equal((await call('pi_list_models')).isError, true);
+      const codexModels = await call('pi_list_models');
+      assert.notEqual(codexModels.isError, true);
+      assert.ok(Array.isArray(codexModels.structuredContent.models));
+      if (!codexModels.structuredContent.executablePath) {
+        assert.deepEqual(codexModels.structuredContent.models, []);
+        assert.match(codexModels.structuredContent.error, /Codex executable not found/);
+      }
       assert.equal((await call('app_refresh_models')).structuredContent.settings.harness, 'codex');
       const missing = await call('pi_submit_task', { prompt: 'Hello', cwd: dir });
       assert.equal(missing.isError, true);
@@ -394,7 +412,13 @@ test('MCP server supports selecting Claude Code harness, updating settings, and 
       })).structuredContent;
       assert.equal(board.harness, 'claude');
 
-      assert.equal((await call('pi_list_models')).isError, true);
+      const claudeModels = await call('pi_list_models');
+      assert.notEqual(claudeModels.isError, true);
+      assert.ok(Array.isArray(claudeModels.structuredContent.models));
+      if (!claudeModels.structuredContent.executablePath) {
+        assert.deepEqual(claudeModels.structuredContent.models, []);
+        assert.match(claudeModels.structuredContent.error, /Claude Code executable not found/);
+      }
       assert.equal((await call('app_refresh_models')).structuredContent.settings.harness, 'claude');
 
       const missing = await call('pi_submit_task', { prompt: 'Hello', cwd: dir });
@@ -607,6 +631,10 @@ test('MCP server exposes task tools and serves the bundled Pi Swarm MCP App', as
     assert.ok(res.contents[0].text.includes('Shared message board'));
     assert.ok(res.contents[0].text.includes('任务看板'));
     assert.ok(res.contents[0].text.includes('共享消息板'));
+    assert.ok(res.contents[0].text.includes('role="combobox"'));
+    assert.ok(res.contents[0].text.includes('btn-refresh-models-inline'));
+    assert.ok(res.contents[0].text.includes('Waiting for model…'));
+    assert.ok(res.contents[0].text.includes('等待上报'));
     assert.ok(Buffer.byteLength(res.contents[0].text, 'utf8') < 10 * 1024 * 1024);
 
     const opened = await client.callTool({
@@ -654,6 +682,371 @@ test('panel language defaults to English and survives reconnects independently o
     await withServer(async (call) => {
       assert.equal((await call('open_pi_swarm_settings')).structuredContent.language, 'en');
     });
+  });
+});
+
+test('normalizeCodexModels and listCodexModels handle app-server pagination, omitted jsonrpc, open stdin, and hidden filtering', {
+  skip: process.platform === 'win32' && 'The mock Codex executable uses a POSIX shebang',
+}, async () => {
+  const unit = normalizeCodexModels([
+    { id: 'hidden-model', hidden: true, displayName: 'Hidden' },
+    {
+      id: 'gpt-5.6-codex',
+      displayName: 'GPT-5.6 Codex',
+      description: 'Default coding model',
+      isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }],
+      defaultReasoningEffort: 'high',
+    },
+    { id: 'gpt-5.6-codex', displayName: 'Duplicate ignored' },
+    {
+      model: 'o4-mini',
+      display_name: 'O4 Mini',
+      is_default: false,
+      supported_reasoning_efforts: ['medium', { effort: 'high' }],
+      default_reasoning_effort: 'medium',
+    },
+  ]);
+  assert.equal(unit.defaultModel, 'gpt-5.6-codex');
+  assert.deepEqual(unit.defaultSupportedEfforts, ['low', 'high']);
+  assert.deepEqual(unit.models, [
+    {
+      id: 'gpt-5.6-codex',
+      label: 'GPT-5.6 Codex',
+      description: 'Default coding model',
+      isDefault: true,
+      supportedEfforts: ['low', 'high'],
+      defaultEffort: 'high',
+    },
+    {
+      id: 'o4-mini',
+      label: 'O4 Mini',
+      isDefault: false,
+      supportedEfforts: ['medium', 'high'],
+      defaultEffort: 'medium',
+    },
+  ]);
+
+  await withTempDir(async (dir) => {
+    const mockCodex = path.join(dir, 'mock-codex');
+    await fs.writeFile(mockCodex, `#!/usr/bin/env node
+const assert = require('node:assert/strict');
+assert.deepEqual(process.argv.slice(2), ['app-server']);
+let stdinEnded = false;
+let initializedSeen = false;
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('end', () => { stdinEnded = true; });
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  const lines = buf.split(/\\r?\\n/);
+  buf = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      assert.equal(stdinEnded, false);
+      console.log(JSON.stringify({ id: msg.id, result: { userAgent: 'codex-mock/1.0' } }));
+    } else if (msg.method === 'initialized') {
+      initializedSeen = true;
+    } else if (msg.method === 'model/list') {
+      assert.equal(stdinEnded, false, 'stdin must remain open until final model/list page');
+      assert.equal(initializedSeen, true);
+      if (!msg.params || !msg.params.cursor) {
+        console.log(JSON.stringify({
+          id: msg.id,
+          result: {
+            data: [
+              { id: 'internal-secret', hidden: true, displayName: 'Internal' },
+              {
+                id: 'gpt-5.6',
+                displayName: 'GPT-5.6',
+                isDefault: true,
+                supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'xhigh' }],
+                defaultReasoningEffort: 'medium',
+              },
+            ],
+            nextCursor: 'page-2',
+          },
+        }));
+      } else {
+        assert.equal(msg.params.cursor, 'page-2');
+        console.log(JSON.stringify({
+          id: msg.id,
+          result: {
+            data: [
+              {
+                id: 'gpt-5.6-mini',
+                display_name: 'GPT-5.6 Mini',
+                supported_reasoning_efforts: ['minimal', 'low'],
+                default_reasoning_effort: 'low',
+              },
+            ],
+            nextCursor: null,
+          },
+        }));
+      }
+    }
+  }
+});
+`, { mode: 0o755 });
+
+    const res = await listCodexModels(mockCodex);
+    assert.equal(res.error, null);
+    assert.equal(res.defaultModel, 'gpt-5.6');
+    assert.deepEqual(res.defaultSupportedEfforts, ['low', 'medium', 'xhigh']);
+    assert.deepEqual(res.models.map((m) => m.id), ['gpt-5.6', 'gpt-5.6-mini']);
+    assert.deepEqual(res.models[1].supportedEfforts, ['minimal', 'low']);
+    assert.equal(res.models[1].defaultEffort, 'low');
+  });
+});
+
+test('normalizeClaudeModels and listClaudeModels avoid strict-mcp/bare flags, resolve default without listing default literally, and strip account', {
+  skip: process.platform === 'win32' && 'The mock Claude executable uses a POSIX shebang',
+}, async () => {
+  const unit = normalizeClaudeModels([
+    { value: 'default', resolvedModel: 'claude-opus-4-6', supportedEffortLevels: ['low', 'medium', 'high', 'max'] },
+    { value: 'opus', displayName: 'Opus 4.6', resolvedModel: 'claude-opus-4-6', supportedEffortLevels: ['low', 'medium', 'high', 'max'] },
+    { value: 'opus[1m]', displayName: 'Opus 4.6 1M', resolvedModel: 'claude-opus-4-6', supportedEffortLevels: ['high', 'max'] },
+    { value: 'opus', displayName: 'Duplicate' },
+  ]);
+  assert.equal(unit.defaultModel, 'claude-opus-4-6');
+  assert.deepEqual(unit.defaultSupportedEfforts, ['low', 'medium', 'high', 'max']);
+  assert.equal(unit.models.some((m) => m.id === 'default'), false);
+  assert.deepEqual(unit.models.map((m) => m.id), ['opus', 'opus[1m]']);
+  assert.equal(unit.models[0].isDefault, true);
+  assert.equal(unit.models[1].isDefault, false);
+
+  await withTempDir(async (dir) => {
+    const mockClaude = path.join(dir, 'mock-claude');
+    await fs.writeFile(mockClaude, `#!/usr/bin/env node
+const assert = require('node:assert/strict');
+const args = process.argv.slice(2);
+assert.ok(args.includes('-p'));
+assert.equal(args[args.indexOf('--input-format') + 1], 'stream-json');
+assert.equal(args[args.indexOf('--output-format') + 1], 'stream-json');
+assert.ok(args.includes('--verbose'));
+assert.ok(args.includes('--no-session-persistence'));
+assert.ok(args.includes('--settings'));
+assert.equal(args.includes('--strict-mcp-config'), false);
+assert.equal(args.includes('--bare'), false);
+assert.equal(process.env.CLAUDECODE, undefined);
+assert.equal(process.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
+
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  const lines = buf.split(/\\r?\\n/);
+  buf = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+      console.log(JSON.stringify({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: msg.request_id,
+          response: {
+            models: [
+              { value: 'default', displayName: 'Default (Sonnet 4.6)', resolvedModel: 'claude-sonnet-4-6', supportedEffortLevels: ['low', 'medium', 'high'] },
+              { value: 'sonnet', displayName: 'Sonnet 4.6', resolvedModel: 'claude-sonnet-4-6', supportedEffortLevels: ['low', 'medium', 'high'] },
+              { value: 'haiku', displayName: 'Haiku 4.5', resolvedModel: 'claude-haiku-4-5', supportedEffortLevels: ['low', 'medium'] },
+            ],
+            account: { email: 'secret@example.com', subscriptionType: 'max' },
+          },
+        },
+      }));
+    }
+  }
+});
+`, { mode: 0o755 });
+
+    const prevEnv = process.env.CLAUDECODE;
+    process.env.CLAUDECODE = '1';
+    try {
+      const res = await listClaudeModels(mockClaude);
+      assert.equal(res.error, null);
+      assert.equal(res.defaultModel, 'claude-sonnet-4-6');
+      assert.deepEqual(res.defaultSupportedEfforts, ['low', 'medium', 'high']);
+      assert.deepEqual(res.models.map((m) => m.id), ['sonnet', 'haiku']);
+      assert.equal(res.models[0].isDefault, true);
+      assert.equal(JSON.stringify(res).includes('account'), false);
+      assert.equal(JSON.stringify(res).includes('secret@example.com'), false);
+    } finally {
+      if (prevEnv === undefined) delete process.env.CLAUDECODE;
+      else process.env.CLAUDECODE = prevEnv;
+    }
+  });
+});
+
+test('findCodexRolloutPath and readCodexRolloutModel sort days descending, skip symlinks, and honor minOffset across resumed turns', async () => {
+  await withTempDir(async (codexHome) => {
+    const tid = '0199a213-81c0-7800-8aa1-bbab2a035a53';
+    const dayOld = path.join(codexHome, 'sessions', '2026', '12', '01');
+    const dayNew = path.join(codexHome, 'sessions', '2026', '12', '03');
+    const outsideDir = path.join(codexHome, 'outside');
+    await fs.mkdir(dayOld, { recursive: true });
+    await fs.mkdir(dayNew, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    const oldRollout = path.join(dayOld, `rollout-2026-12-01T00-00-00-${tid}.jsonl`);
+    const newRollout = path.join(dayNew, `rollout-2026-12-03T12-00-00-${tid}.jsonl`);
+    const symlinkTarget = path.join(outsideDir, `rollout-9999-99-99T00-00-00-${tid}.jsonl`);
+    await fs.writeFile(oldRollout, `${JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-old' } })}\n`);
+    await fs.writeFile(newRollout, `${JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5.5' } })}\n`);
+    await fs.writeFile(symlinkTarget, `${JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-symlink-trap' } })}\n`);
+
+    if (process.platform !== 'win32') {
+      await fs.symlink(outsideDir, path.join(codexHome, 'sessions', '2026', '12', '99')).catch(() => {});
+      await fs.symlink(symlinkTarget, path.join(dayNew, `rollout-9999-99-99T00-00-00-${tid}.jsonl`)).catch(() => {});
+    }
+
+    const found = await findCodexRolloutPath(tid, { codexHome });
+    assert.equal(found, newRollout);
+    assert.equal(await readCodexRolloutModel(found), 'gpt-5.5');
+
+    const minOffset = (await fs.stat(found)).size;
+    assert.equal(await readCodexRolloutModel(found, { minOffset }), null);
+
+    await fs.appendFile(found, `${JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5.6-codex' } })}\n`);
+    assert.equal(await readCodexRolloutModel(found, { minOffset }), 'gpt-5.6-codex');
+  });
+});
+
+test('MCP panel caches models per harness and non-blocking listModels allows switching harnesses while probing', {
+  skip: process.platform === 'win32' && 'Mock harness scripts use POSIX shebangs',
+}, async () => {
+  await withTempDir(async (dir) => {
+    const dataDir = path.join(dir, 'data');
+    const mockPi = path.join(dir, 'mock-pi');
+    const mockCodex = path.join(dir, 'mock-codex');
+    const slowCodex = path.join(dir, 'slow-codex');
+    const mockClaude = path.join(dir, 'mock-claude');
+
+    await fs.writeFile(mockPi, `#!/usr/bin/env node
+console.log('provider  model\\nopenai    gpt-5\\nanthropic claude-sonnet-4-6');
+`, { mode: 0o755 });
+
+    const codexServerScript = (delayMs) => `#!/usr/bin/env node
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  const lines = buf.split(/\\r?\\n/);
+  buf = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ id: msg.id, result: {} }));
+    } else if (msg.method === 'model/list') {
+      setTimeout(() => {
+        console.log(JSON.stringify({
+          id: msg.id,
+          result: {
+            data: [
+              { id: 'gpt-5.6-luna', displayName: 'GPT-5.6 Luna', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] },
+            ],
+            nextCursor: null,
+          },
+        }));
+      }, ${delayMs});
+    }
+  }
+});
+`;
+    await fs.writeFile(mockCodex, codexServerScript(0), { mode: 0o755 });
+    await fs.writeFile(slowCodex, codexServerScript(400), { mode: 0o755 });
+    await fs.writeFile(mockClaude, `#!/usr/bin/env node
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  const lines = buf.split(/\\r?\\n/);
+  buf = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+      console.log(JSON.stringify({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: msg.request_id,
+          response: {
+            models: [
+              { value: 'default', resolvedModel: 'claude-sonnet-4-6', supportedEffortLevels: ['low', 'medium', 'high'] },
+              { value: 'sonnet', displayName: 'Sonnet 4.6', resolvedModel: 'claude-sonnet-4-6', supportedEffortLevels: ['low', 'medium', 'high'] },
+            ],
+          },
+        },
+      }));
+    }
+  }
+});
+`, { mode: 0o755 });
+
+    const { server } = createSwarmPiServer({ dataDir });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'multi-harness-models-test', version: '1.0.0' });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const call = (name, argumentsObj = {}) => client.callTool({ name, arguments: argumentsObj });
+
+    try {
+      const initial = (await call('app_get_state')).structuredContent;
+      const saved = (await call('app_save_settings', {
+        settings: {
+          ...initial.settings,
+          piPath: mockPi,
+          codexPath: mockCodex,
+          claudePath: mockClaude,
+        },
+      })).structuredContent;
+
+      await call('app_refresh_models', { harness: 'codex', executablePath: mockCodex });
+      await call('app_refresh_models', { harness: 'claude', executablePath: mockClaude });
+      const stateAfterPi = (await call('app_refresh_models', { harness: 'pi', executablePath: mockPi })).structuredContent;
+
+      assert.deepEqual(stateAfterPi.modelsByHarness.codex.models.map((m) => m.id), ['gpt-5.6-luna']);
+      assert.deepEqual(stateAfterPi.modelsByHarness.claude.models.map((m) => m.id), ['sonnet']);
+      assert.deepEqual(stateAfterPi.modelsByHarness.pi.models.map((m) => m.id), ['openai/gpt-5', 'anthropic/claude-sonnet-4-6']);
+
+      const codexListed = await call('pi_list_models', { harness: 'codex' });
+      assert.notEqual(codexListed.isError, true);
+      assert.deepEqual(codexListed.structuredContent.models.map((m) => m.id), ['gpt-5.6-luna']);
+
+      const claudeListed = await call('pi_list_models', { harness: 'claude' });
+      assert.notEqual(claudeListed.isError, true);
+      assert.deepEqual(claudeListed.structuredContent.models.map((m) => m.id), ['sonnet']);
+
+      const missingRes = (await call('app_refresh_models', {
+        harness: 'codex',
+        executablePath: path.join(dir, 'does-not-exist'),
+      })).structuredContent;
+      assert.deepEqual(missingRes.modelsByHarness.codex.models, []);
+      assert.match(missingRes.modelsByHarness.codex.error, /Codex executable not found/);
+
+      const slowProbePromise = call('app_refresh_models', {
+        harness: 'codex',
+        refresh: true,
+        executablePath: slowCodex,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const switchRes = await call('app_save_settings', {
+        settings: { ...saved.settings, harness: 'claude' },
+      });
+      assert.notEqual(switchRes.isError, true, JSON.stringify(switchRes.content));
+      assert.equal(switchRes.structuredContent.settings.harness, 'claude');
+
+      const slowResult = await slowProbePromise;
+      assert.deepEqual(slowResult.structuredContent.modelsByHarness.codex.models.map((m) => m.id), ['gpt-5.6-luna']);
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
 

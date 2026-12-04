@@ -102,7 +102,7 @@ agy plugin install ./agy-swarm-pi
 
 成员通过最终回复中的 `SWARM_POST @成员 消息` 交接。重复交接或达到安全上限时，协调器可查看被暂缓的原始消息，再决定是否继续派单。切换执行器前，请先等待任务完成或取消任务。旧看板可继续查看，切回原执行器后可继续发消息。
 
-插件数据目录保存看板历史、协调器游标、派单去重键、任务日志、Pi 会话文件和 Codex / Claude Code 会话 ID。MCP 重启时会恢复看板，并把尚未确认的派单标记为中断，供协调器核对后续处理。Codex 与 Claude Code 会话正文由各自 CLI 保存。Codex 的 JSONL 输出未上报实际模型，面板会单独显示配置模型。
+插件数据目录保存看板历史、协调器游标、派单去重键、任务日志、Pi 会话文件和 Codex / Claude Code 会话 ID。MCP 重启时会恢复看板，并把尚未确认的派单标记为中断，供协调器核对后续处理。Codex 与 Claude Code 会话正文由各自 CLI 保存。设置页支持从 Pi、Codex 和 Claude Code CLI 实时获取可用模型列表（提供可搜索的模型选择器及推理强度选项过滤）。对于 Codex，持久化会话会从会话 rollout 元数据（`turn_context.payload.model`）读取实际调用模型，无会话的一次回退任务则会回退显示显式配置的 `--model`。
 
 ### 从面板更新
 

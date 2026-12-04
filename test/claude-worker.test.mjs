@@ -30,72 +30,123 @@ test('Claude Code worker keeps its worktree and resumes its exact session across
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-const prompt = fs.readFileSync(0, 'utf8');
-const sessionId = '${sessionId}';
 const emit = (evt) => console.log(JSON.stringify(evt));
 assert.equal(process.env.CLAUDECODE, undefined);
 assert.ok(args.includes('-p'));
 assert.equal(args[args.indexOf('--output-format') + 1], 'stream-json');
 assert.ok(args.includes('--verbose'));
-emit({ type: 'system', subtype: 'init', session_id: sessionId, model: 'sonnet' });
-emit({
-  type: 'assistant',
-  session_id: sessionId,
-  message: {
-    role: 'assistant',
-    model: 'claude-sonnet-4-6',
-    content: [
-      { type: 'text', text: 'SWARM_POST @coordinator Interim' },
-      { type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'tracked.txt' } },
-    ],
-  },
-});
-if (prompt.includes('FAIL_TURN')) {
+if (args.includes('--input-format')) {
+  assert.equal(process.env.ENABLE_CLAUDEAI_MCP_SERVERS, 'false');
   assert.ok(args.includes('--no-session-persistence'));
-  emit({
-    type: 'result',
-    subtype: 'error_during_execution',
-    is_error: true,
-    session_id: sessionId,
-    result: 'This must not be routed',
-    errors: ['Synthetic Claude failure'],
+  assert.ok(!args.includes('--strict-mcp-config'));
+  assert.ok(!args.includes('--bare'));
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    const lines = buf.split(/\\r?\\n/);
+    buf = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.type === 'control_request' && msg.request && msg.request.subtype === 'initialize') {
+        emit({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: msg.request_id,
+            response: {
+              models: [
+                {
+                  value: 'default',
+                  displayName: 'Default (Sonnet 4.6)',
+                  resolvedModel: 'claude-sonnet-4-6',
+                  supportedEffortLevels: ['low', 'medium', 'high'],
+                },
+                {
+                  value: 'sonnet',
+                  displayName: 'Sonnet 4.6',
+                  resolvedModel: 'claude-sonnet-4-6',
+                  supportedEffortLevels: ['low', 'medium', 'high'],
+                },
+                {
+                  value: 'opus',
+                  displayName: 'Opus 4.6',
+                  resolvedModel: 'claude-opus-4-6',
+                  supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+                },
+              ],
+              account: { email: 'hidden@example.com' },
+            },
+          },
+        });
+        process.exit(0);
+      }
+    }
   });
-} else if (prompt.includes('写入文件')) {
-  assert.ok(!args.includes('--resume'));
-  assert.ok(!args.includes('--no-session-persistence'));
-  assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
-  assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
-  assert.equal(args[args.indexOf('--effort') + 1], 'high');
-  assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Edit,Bash');
+} else {
+  const prompt = fs.readFileSync(0, 'utf8');
+  const sessionId = '${sessionId}';
+  emit({ type: 'system', subtype: 'init', session_id: sessionId, model: 'sonnet' });
   emit({
     type: 'assistant',
     session_id: sessionId,
     message: {
       role: 'assistant',
       model: 'claude-sonnet-4-6',
-      content: [{ type: 'tool_use', id: 'toolu_2', name: 'Edit', input: { file_path: 'tracked.txt' } }],
+      content: [
+        { type: 'text', text: 'SWARM_POST @coordinator Interim' },
+        { type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'tracked.txt' } },
+      ],
     },
   });
-  fs.writeFileSync('tracked.txt', 'edited by Claude Code\\n');
-  emit({
-    type: 'result',
-    subtype: 'success',
-    is_error: false,
-    session_id: sessionId,
-    result: 'Edited\\nSWARM_POST @coordinator Ready for review',
-    usage: { input_tokens: 12, output_tokens: 34 },
-  });
-} else {
-  assert.equal(args[args.indexOf('--resume') + 1], sessionId);
-  assert.equal(fs.readFileSync('tracked.txt', 'utf8'), 'edited by Claude Code\\n');
-  emit({
-    type: 'result',
-    subtype: 'success',
-    is_error: false,
-    session_id: sessionId,
-    result: 'Resumed',
-    usage: { input_tokens: 20, output_tokens: 15 },
-  });
+  if (prompt.includes('FAIL_TURN')) {
+    assert.ok(args.includes('--no-session-persistence'));
+    emit({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      session_id: sessionId,
+      result: 'This must not be routed',
+      errors: ['Synthetic Claude failure'],
+    });
+  } else if (prompt.includes('写入文件')) {
+    assert.ok(!args.includes('--resume'));
+    assert.ok(!args.includes('--no-session-persistence'));
+    assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
+    assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
+    assert.equal(args[args.indexOf('--effort') + 1], 'high');
+    assert.equal(args[args.indexOf('--allowedTools') + 1], 'Read,Edit,Bash');
+    emit({
+      type: 'assistant',
+      session_id: sessionId,
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'tool_use', id: 'toolu_2', name: 'Edit', input: { file_path: 'tracked.txt' } }],
+      },
+    });
+    fs.writeFileSync('tracked.txt', 'edited by Claude Code\\n');
+    emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: sessionId,
+      result: 'Edited\\nSWARM_POST @coordinator Ready for review',
+      usage: { input_tokens: 12, output_tokens: 34 },
+    });
+  } else {
+    assert.equal(args[args.indexOf('--resume') + 1], sessionId);
+    assert.equal(fs.readFileSync('tracked.txt', 'utf8'), 'edited by Claude Code\\n');
+    emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: sessionId,
+      result: 'Resumed',
+      usage: { input_tokens: 20, output_tokens: 15 },
+    });
+  }
 }
 `, { mode: 0o755 });
 
@@ -113,6 +164,15 @@ if (prompt.includes('FAIL_TURN')) {
         claudeAllowedTools: 'Read,Edit,Bash',
       },
     }, { fromPanel: true });
+
+    const listed = await taskManager.listModels({ harness: 'claude', refresh: true });
+    assert.equal(listed.error, null);
+    assert.equal(listed.defaultModel, 'claude-sonnet-4-6');
+    assert.deepEqual(listed.defaultSupportedEfforts, ['low', 'medium', 'high']);
+    assert.deepEqual(listed.models.map((m) => m.id), ['sonnet', 'opus']);
+    assert.equal(listed.models.find((m) => m.id === 'sonnet')?.isDefault, true);
+    assert.equal(JSON.stringify(listed).includes('hidden@example.com'), false);
+    assert.equal(JSON.stringify(listed).includes('"account"'), false);
 
     const boards = new SwarmBoards(taskManager, settingsStore);
     const { id } = await boards.create({
