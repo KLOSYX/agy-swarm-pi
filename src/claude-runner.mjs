@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -5,6 +6,13 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 const SESSION_ID = /^[a-z0-9][a-z0-9_-]{3,127}$/i;
+
+function spawnClaude(executable, args, options) {
+  if (process.platform === 'win32' && /\.(cjs|mjs|js)$/i.test(executable)) {
+    return spawn(process.execPath, [executable, ...args], options);
+  }
+  return spawn(executable, args, options);
+}
 
 function windowsNpmCandidates(dir) {
   return [
@@ -77,6 +85,239 @@ export async function resolveClaudeExecutable(setting = 'auto') {
     }
   }
   return { found: false, path: null, searched };
+}
+
+function normalizeEffortList(rawEfforts) {
+  if (!Array.isArray(rawEfforts)) return [];
+  const result = [];
+  const seen = new Set();
+  for (const entry of rawEfforts) {
+    const effort = String(entry ?? '').trim().toLowerCase();
+    if (effort && !seen.has(effort)) {
+      seen.add(effort);
+      result.push(effort);
+    }
+  }
+  return result;
+}
+
+export function normalizeClaudeModels(rawModels) {
+  const models = [];
+  const seen = new Set();
+  let defaultModel = null;
+  let defaultSupportedEfforts = null;
+
+  for (const item of Array.isArray(rawModels) ? rawModels : []) {
+    if (!item || typeof item !== 'object') continue;
+    const rawValue = String(item.value ?? item.id ?? '').trim();
+    if (!rawValue) continue;
+
+    if (rawValue.toLowerCase() === 'default') {
+      defaultModel = String(item.resolvedModel || '').trim() || null;
+      const efforts = normalizeEffortList(item.supportedEffortLevels);
+      defaultSupportedEfforts = efforts.length ? efforts : null;
+      continue;
+    }
+
+    if (seen.has(rawValue)) continue;
+    seen.add(rawValue);
+
+    const label = String(item.displayName || '').trim() || undefined;
+    const resolvedModel = String(item.resolvedModel || '').trim() || undefined;
+    const description = String(item.description || '').trim() || undefined;
+    const supportedEfforts = normalizeEffortList(item.supportedEffortLevels);
+    const isDefault = Boolean(item.isDefault === true);
+
+    models.push({
+      id: rawValue,
+      ...(label ? { label } : {}),
+      ...(resolvedModel ? { resolvedModel } : {}),
+      ...(description ? { description } : {}),
+      isDefault,
+      ...(supportedEfforts.length ? { supportedEfforts } : {}),
+    });
+  }
+
+  if (defaultModel && !models.some((m) => m.isDefault)) {
+    const exactMatch = models.find((m) => m.id === defaultModel);
+    const aliasMatch = exactMatch || models.find((m) => m.resolvedModel === defaultModel && !m.id.includes('['));
+    if (aliasMatch) aliasMatch.isDefault = true;
+  }
+
+  return {
+    models,
+    defaultModel,
+    defaultSupportedEfforts,
+  };
+}
+
+export async function listClaudeModels(executablePath, { timeoutMs = 15000 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let closed = false;
+    let stdoutBuffer = '';
+    let stderr = '';
+    let killTimer = null;
+
+    const spawnEnv = {
+      ...process.env,
+      ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
+    };
+    delete spawnEnv.CLAUDECODE;
+
+    const args = [
+      '-p',
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--no-session-persistence',
+      '--settings', '{"disableAllHooks":true}',
+    ];
+
+    const child = spawnClaude(executablePath, args, {
+      cwd: os.tmpdir(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: spawnEnv,
+    });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      try {
+        if (!child.stdin.destroyed) child.stdin.end();
+      } catch {
+        // Ignore stdin close errors during teardown.
+      }
+      if (!closed) {
+        try {
+          child.kill('SIGTERM');
+          killTimer = setTimeout(() => {
+            if (!closed) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // Ignore kill errors if already exited.
+              }
+            }
+          }, 1500);
+          killTimer.unref();
+        } catch {
+          // Ignore kill errors if already exited.
+        }
+      }
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        models: [],
+        defaultModel: null,
+        defaultSupportedEfforts: null,
+        error: `${stderr ? `${stderr.trim()}\n` : ''}Timed out waiting for Claude Code initialize`.trim(),
+      });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdin.on('error', () => {});
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      stdoutBuffer += chunk;
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() ?? '';
+
+      for (const line of lines) {
+        if (settled) break;
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let event;
+        try {
+          event = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+        if (!event || event.type !== 'control_response') continue;
+
+        const requestId = event.response?.request_id ?? event.request_id;
+        if (requestId && requestId !== 'swarm-pi-init') continue;
+
+        if (event.response?.subtype === 'error') {
+          finish({
+            models: [],
+            defaultModel: null,
+            defaultSupportedEfforts: null,
+            error: String(event.response.error || 'Claude Code initialize failed'),
+          });
+          return;
+        }
+
+        const rawModels = event.response?.response?.models ?? event.response?.models;
+        if (!Array.isArray(rawModels)) {
+          finish({
+            models: [],
+            defaultModel: null,
+            defaultSupportedEfforts: null,
+            error: 'Claude Code initialize response did not include models',
+          });
+          return;
+        }
+
+        finish({
+          ...normalizeClaudeModels(rawModels),
+          error: null,
+        });
+        return;
+      }
+    });
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+
+    child.on('error', (err) => {
+      finish({
+        models: [],
+        defaultModel: null,
+        defaultSupportedEfforts: null,
+        error: err.message,
+      });
+    });
+
+    child.on('close', (code) => {
+      closed = true;
+      clearTimeout(killTimer);
+      if (settled) return;
+      const errMsg = stderr.trim() || `Claude Code exited before returning models (code ${code ?? -1})`;
+      finish({
+        models: [],
+        defaultModel: null,
+        defaultSupportedEfforts: null,
+        error: errMsg,
+      });
+    });
+
+    try {
+      child.stdin.write(`${JSON.stringify({
+        type: 'control_request',
+        request_id: 'swarm-pi-init',
+        request: { subtype: 'initialize' },
+      })}\n`);
+    } catch (err) {
+      finish({
+        models: [],
+        defaultModel: null,
+        defaultSupportedEfforts: null,
+        error: err.message || 'Failed to write to Claude Code stdin',
+      });
+    }
+  });
 }
 
 export function buildClaudeArgs({

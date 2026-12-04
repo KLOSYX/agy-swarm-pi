@@ -5,13 +5,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { resolveEffectiveProfile } from './config.mjs';
+import { HARNESSES, resolveEffectiveProfile } from './config.mjs';
 import {
-  buildCodexArgs, parseCodexJsonOutput, readCodexSession, resolveCodexExecutable,
+  buildCodexArgs,
+  findCodexRolloutPath,
+  getCodexRolloutSize,
+  listCodexModels,
+  parseCodexJsonOutput,
+  readCodexRolloutModel,
+  readCodexSession,
+  resolveCodexExecutable,
 } from './codex-runner.mjs';
 import {
-  buildClaudeArgs, parseClaudeJsonOutput, readClaudeSession, resolveClaudeExecutable,
+  buildClaudeArgs,
+  listClaudeModels,
+  parseClaudeJsonOutput,
+  readClaudeSession,
+  resolveClaudeExecutable,
 } from './claude-runner.mjs';
+import pluginManifest from '../plugin.json' with { type: 'json' };
 
 const execFileAsync = promisify(execFile);
 
@@ -316,6 +328,19 @@ export function parseListModelsOutput(stdoutText) {
   return models;
 }
 
+function createEmptyModelsCache(harness) {
+  return {
+    harness,
+    updatedAt: null,
+    models: [],
+    defaultModel: null,
+    defaultSupportedEfforts: null,
+    rawOutput: '',
+    error: null,
+    executablePath: null,
+  };
+}
+
 export class PiTaskManager {
   constructor({ dataDir, settingsStore, claimWork }) {
     this.dataDir = dataDir;
@@ -326,11 +351,27 @@ export class PiTaskManager {
     this.sessionLeases = new Set();
     this.pendingStarts = 0;
     this.updatingSettings = false;
-    this.modelsCache = {
-      updatedAt: null,
-      models: [],
-      rawOutput: '',
-      error: null,
+    this.modelsByHarness = {
+      pi: createEmptyModelsCache('pi'),
+      codex: createEmptyModelsCache('codex'),
+      claude: createEmptyModelsCache('claude'),
+    };
+    this.modelRefreshInFlight = new Map();
+  }
+
+  get modelsCache() {
+    return this.modelsByHarness.pi;
+  }
+
+  getModelsCache(harness = 'pi') {
+    return this.modelsByHarness[harness] || createEmptyModelsCache(harness);
+  }
+
+  getAllModelsCaches() {
+    return {
+      pi: { ...this.modelsByHarness.pi },
+      codex: { ...this.modelsByHarness.codex },
+      claude: { ...this.modelsByHarness.claude },
     };
   }
 
@@ -360,75 +401,150 @@ export class PiTaskManager {
     }
   }
 
-  async listModels(options = {}) {
-    return this.withSelectedHarness(() => this.loadPiModels(options));
-  }
-
-  async loadPiModels({ refresh = false } = {}) {
+  async listModels({ refresh = false, harness, executablePath } = {}) {
     const settings = await this.settingsStore.load();
-    if (settings.harness !== 'pi') {
-      throw new Error('Model discovery is available when Pi is selected in Settings. Codex and Claude Code use their CLI model configuration or a manually entered model.');
-    }
-    if (!refresh && this.modelsCache.updatedAt) {
-      return this.modelsCache;
+    const targetHarness = harness !== undefined && harness !== null && String(harness).trim() !== ''
+      ? String(harness).trim().toLowerCase()
+      : settings.harness;
+    if (!HARNESSES.includes(targetHarness)) {
+      throw new Error(`Invalid harness "${harness}". Allowed: ${HARNESSES.join(', ')}`);
     }
 
-    const resolved = await resolvePiExecutable(settings.piPath);
+    const settingPath = executablePath !== undefined && String(executablePath).trim() !== ''
+      ? String(executablePath).trim()
+      : targetHarness === 'codex'
+        ? settings.codexPath
+        : targetHarness === 'claude'
+          ? settings.claudePath
+          : settings.piPath;
+
+    const resolved = targetHarness === 'codex'
+      ? await resolveCodexExecutable(settingPath)
+      : targetHarness === 'claude'
+        ? await resolveClaudeExecutable(settingPath)
+        : await resolvePiExecutable(settingPath);
+
     if (!resolved.found) {
-      this.modelsCache = {
+      const error = targetHarness === 'codex'
+        ? `Codex executable not found (codexPath="${settingPath}"). Install the Codex CLI or set codexPath in settings.`
+        : targetHarness === 'claude'
+          ? `Claude Code executable not found (claudePath="${settingPath}"). Install the Claude Code CLI or set claudePath in settings.`
+          : `Pi executable not found (piPath="${settingPath}"). Install @mariozechner/pi-coding-agent or set piPath in settings.`;
+      const cache = {
+        harness: targetHarness,
         updatedAt: new Date().toISOString(),
         models: [],
+        defaultModel: null,
+        defaultSupportedEfforts: null,
         rawOutput: '',
-        error: `Pi executable not found (piPath="${settings.piPath}"). Install @mariozechner/pi-coding-agent or set piPath in settings.`,
+        error,
+        executablePath: null,
       };
-      return this.modelsCache;
+      this.modelsByHarness[targetHarness] = cache;
+      return cache;
     }
 
-    const output = await new Promise((resolve) => {
-      const child = spawnWorker(resolved.path, ['--list-models'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
-      });
-      let stdout = '';
-      let stderr = '';
-      const timer = setTimeout(() => {
-        child.kill('SIGTERM');
-        resolve({ code: -1, stdout, stderr: `${stderr}\nTimed out running pi --list-models` });
-      }, 15000);
+    const cached = this.modelsByHarness[targetHarness];
+    if (!refresh && cached?.updatedAt && cached.executablePath === resolved.path && !cached.error) {
+      return cached;
+    }
 
-      child.stdout.on('data', (chunk) => {
-        stdout += chunk.toString('utf8');
-      });
-      child.stderr.on('data', (chunk) => {
-        stderr += chunk.toString('utf8');
-      });
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({ code: -1, stdout, stderr: err.message });
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({ code, stdout, stderr });
-      });
+    const inflightKey = `${targetHarness}:${resolved.path}`;
+    const existing = this.modelRefreshInFlight.get(inflightKey);
+    if (existing) {
+      return existing;
+    }
+
+    const probePromise = (async () => {
+      let nextCache;
+      if (targetHarness === 'pi') {
+        const output = await new Promise((resolve) => {
+          const child = spawnWorker(resolved.path, ['--list-models'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: process.env,
+          });
+          let stdout = '';
+          let stderr = '';
+          const timer = setTimeout(() => {
+            child.kill('SIGTERM');
+            resolve({ code: -1, stdout, stderr: `${stderr}\nTimed out running pi --list-models` });
+          }, 15000);
+
+          child.stdout.on('data', (chunk) => {
+            stdout += chunk.toString('utf8');
+          });
+          child.stderr.on('data', (chunk) => {
+            stderr += chunk.toString('utf8');
+          });
+          child.on('error', (err) => {
+            clearTimeout(timer);
+            resolve({ code: -1, stdout, stderr: err.message });
+          });
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ code, stdout, stderr });
+          });
+        });
+
+        if (output.code !== 0) {
+          nextCache = {
+            harness: 'pi',
+            updatedAt: new Date().toISOString(),
+            models: [],
+            defaultModel: null,
+            defaultSupportedEfforts: null,
+            rawOutput: output.stdout,
+            error: (output.stderr || output.stdout || `pi --list-models exited with code ${output.code}`).trim(),
+            executablePath: resolved.path,
+          };
+        } else {
+          nextCache = {
+            harness: 'pi',
+            updatedAt: new Date().toISOString(),
+            models: parseListModelsOutput(output.stdout),
+            defaultModel: null,
+            defaultSupportedEfforts: null,
+            rawOutput: output.stdout,
+            error: null,
+            executablePath: resolved.path,
+          };
+        }
+      } else if (targetHarness === 'codex') {
+        const res = await listCodexModels(resolved.path, { clientVersion: pluginManifest.version });
+        nextCache = {
+          harness: 'codex',
+          updatedAt: new Date().toISOString(),
+          models: res.models || [],
+          defaultModel: res.defaultModel || null,
+          defaultSupportedEfforts: res.defaultSupportedEfforts || null,
+          rawOutput: '',
+          error: res.error || null,
+          executablePath: resolved.path,
+        };
+      } else {
+        const res = await listClaudeModels(resolved.path);
+        nextCache = {
+          harness: 'claude',
+          updatedAt: new Date().toISOString(),
+          models: res.models || [],
+          defaultModel: res.defaultModel || null,
+          defaultSupportedEfforts: res.defaultSupportedEfforts || null,
+          rawOutput: '',
+          error: res.error || null,
+          executablePath: resolved.path,
+        };
+      }
+
+      this.modelsByHarness[targetHarness] = nextCache;
+      return nextCache;
+    })().finally(() => {
+      if (this.modelRefreshInFlight.get(inflightKey) === probePromise) {
+        this.modelRefreshInFlight.delete(inflightKey);
+      }
     });
 
-    if (output.code !== 0) {
-      this.modelsCache = {
-        updatedAt: new Date().toISOString(),
-        models: [],
-        rawOutput: output.stdout,
-        error: (output.stderr || output.stdout || `pi --list-models exited with code ${output.code}`).trim(),
-      };
-      return this.modelsCache;
-    }
-
-    this.modelsCache = {
-      updatedAt: new Date().toISOString(),
-      models: parseListModelsOutput(output.stdout),
-      rawOutput: output.stdout,
-      error: null,
-    };
-    return this.modelsCache;
+    this.modelRefreshInFlight.set(inflightKey, probePromise);
+    return probePromise;
   }
 
   async createWorktree({ cwd, taskId, label, role }) {
@@ -572,6 +688,53 @@ export class PiTaskManager {
     }
   }
 
+  async probeCodexTaskModel(task, { force = false, allowLegacyOffset = false } = {}) {
+    if (task.profile.harness !== 'codex' || task.codexEphemeral) {
+      return task.codexActualModel || null;
+    }
+    if (!force) {
+      if (task.codexProbePromise) return task.codexActualModel || null;
+      if (Date.now() - task.codexLastProbeAt < 400) return task.codexActualModel || null;
+    } else if (task.codexProbePromise) {
+      await task.codexProbePromise.catch(() => {});
+    }
+
+    const threadId = task.codexThreadId || parseCodexJsonOutput(task.stdout).threadId;
+    if (!threadId) return null;
+    task.codexThreadId = threadId;
+    task.codexLastProbeAt = Date.now();
+
+    const run = (async () => {
+      if (!task.codexRolloutPath) {
+        task.codexRolloutPath = await findCodexRolloutPath(threadId);
+      }
+      if (!task.codexRolloutPath) return null;
+      let model = await readCodexRolloutModel(task.codexRolloutPath, {
+        minOffset: task.codexRolloutMinOffset || 0,
+      });
+      if (!model && allowLegacyOffset && (task.codexRolloutMinOffset || 0) > 0) {
+        model = await readCodexRolloutModel(task.codexRolloutPath, { minOffset: 0 });
+      }
+      if (model) task.codexActualModel = model;
+      return task.codexActualModel || null;
+    })().catch(() => task.codexActualModel || null)
+      .finally(() => {
+        if (task.codexProbePromise === run) {
+          task.codexProbePromise = null;
+        }
+      });
+
+    task.codexProbePromise = run;
+    return run;
+  }
+
+  async refreshRunningCodexModels() {
+    const running = Array.from(this.tasks.values()).filter(
+      (task) => task.status === 'running' && task.profile.harness === 'codex' && !task.codexEphemeral,
+    );
+    await Promise.all(running.map((task) => this.probeCodexTaskModel(task)));
+  }
+
   async startTask({
     prompt, cwd, role, label, sessionKey, worktree, finishOnSettled,
     profile, executable, lease,
@@ -601,6 +764,15 @@ export class PiTaskManager {
     }
 
     const codexSession = codex ? await readCodexSession(this.dataDir, runCwd, sessionKey) : null;
+    const codexEphemeral = Boolean(codex && !codexSession?.sessionPath);
+    let initialRolloutPath = null;
+    let initialRolloutOffset = 0;
+    if (codex && !codexEphemeral && codexSession?.threadId) {
+      initialRolloutPath = await findCodexRolloutPath(codexSession.threadId);
+      if (initialRolloutPath) {
+        initialRolloutOffset = await getCodexRolloutSize(initialRolloutPath);
+      }
+    }
     const claudeSession = claude ? await readClaudeSession(this.dataDir, runCwd, sessionKey) : null;
     const outputPath = codex ? `${logPath}.reply` : null;
     const args = codex
@@ -657,6 +829,14 @@ export class PiTaskManager {
       timedOut: false,
       cancelled: false,
       timer: null,
+      codexEphemeral,
+      codexThreadId: codexSession?.threadId || null,
+      codexRolloutPath: initialRolloutPath,
+      codexRolloutMinOffset: initialRolloutOffset,
+      codexActualModel: null,
+      codexProbePromise: null,
+      codexLastProbeAt: 0,
+      codexProbeTimer: null,
     };
 
     task.timer = setTimeout(() => {
@@ -677,6 +857,20 @@ export class PiTaskManager {
     child.stdout.on('data', (text) => {
       task.stdout += text;
       logStream.write(text).catch(() => {});
+      if (codex && !codexEphemeral && !task.codexActualModel) {
+        if (text.includes('thread.started') || text.includes('turn.started') || text.includes('item.') || text.includes('thread_id')) {
+          void this.probeCodexTaskModel(task);
+          if (!task.codexProbeTimer) {
+            task.codexProbeTimer = setTimeout(() => {
+              task.codexProbeTimer = null;
+              if (task.status === 'running' && !task.codexActualModel) {
+                void this.probeCodexTaskModel(task, { force: true });
+              }
+            }, 350);
+            task.codexProbeTimer.unref();
+          }
+        }
+      }
       if (harness !== 'pi' || !finishOnSettled || settled) return;
       const lines = (pendingLine + text).split('\n');
       pendingLine = lines.pop() || '';
@@ -713,6 +907,8 @@ export class PiTaskManager {
       clearTimeout(task.timer);
       clearTimeout(settleTimer);
       clearTimeout(forceTimer);
+      clearTimeout(task.codexProbeTimer);
+      task.codexProbeTimer = null;
       task.exitCode = code;
       let status;
       if (task.cancelled) {
@@ -730,8 +926,22 @@ export class PiTaskManager {
       }
       if (codex) {
         try {
+          const parsed = parseCodexJsonOutput(task.stdout);
+          if (parsed.threadId) task.codexThreadId = parsed.threadId;
+          if (!parsed.actualModel && !task.codexEphemeral && task.codexThreadId) {
+            await this.probeCodexTaskModel(task, {
+              force: true,
+              allowLegacyOffset: false,
+            });
+            for (let attempt = 0; attempt < 2 && !task.codexActualModel && status === 'completed'; attempt += 1) {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              await this.probeCodexTaskModel(task, { force: true, allowLegacyOffset: false });
+            }
+            if (!task.codexActualModel && status === 'completed' && (task.codexRolloutMinOffset || 0) > 0) {
+              await this.probeCodexTaskModel(task, { force: true, allowLegacyOffset: true });
+            }
+          }
           if (status === 'completed') {
-            const parsed = parseCodexJsonOutput(task.stdout);
             if (parsed.errorText || !parsed.completed) {
               throw new Error(parsed.errorText || 'Codex exited without completing the turn');
             }
@@ -821,6 +1031,20 @@ export class PiTaskManager {
     const elapsedMs = (task.endedAt || Date.now()) - task.createdAt;
     const stderrTail = task.stderr.trim().slice(-2000);
 
+    let actualModel = parsed.actualModel;
+    if (harness === 'codex') {
+      actualModel = parsed.actualModel || task.codexActualModel || null;
+      if (
+        !actualModel &&
+        task.profile.model &&
+        (task.codexEphemeral
+          ? (parsed.jsonEvents > 0 || task.status === 'completed')
+          : task.status === 'completed')
+      ) {
+        actualModel = task.profile.model;
+      }
+    }
+
     return {
       task_id: task.taskId,
       label: task.label,
@@ -830,7 +1054,7 @@ export class PiTaskManager {
       cwd: task.cwd,
       worktree: task.worktree,
       profile: task.profile,
-      actual_model: parsed.actualModel,
+      actual_model: actualModel,
       usage: parsed.usage,
       elapsed_ms: elapsedMs,
       exit_code: task.exitCode,
@@ -865,6 +1089,10 @@ export class PiTaskManager {
       ]);
     }
 
+    if (task.status === 'running' && task.profile.harness === 'codex' && !task.codexEphemeral) {
+      await this.probeCodexTaskModel(task);
+    }
+
     if (task.worktree && task.status !== 'running') {
       await this.inspectWorktree(task.worktree);
     }
@@ -897,6 +1125,9 @@ export class PiTaskManager {
     }
 
     for (const t of tasks) {
+      if (t.status === 'running' && t.profile.harness === 'codex' && !t.codexEphemeral) {
+        await this.probeCodexTaskModel(t);
+      }
       if (t.worktree && t.status !== 'running') {
         await this.inspectWorktree(t.worktree);
       }

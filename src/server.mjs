@@ -18,6 +18,7 @@ import {
   CODEX_SANDBOX_MODES,
   CODEX_THINKING_LEVELS,
   DEFAULT_SETTINGS,
+  HARNESSES,
   ROLE_THINKING_OPTIONS,
   SettingsStore,
   TASK_THINKING_LEVELS,
@@ -114,7 +115,11 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
   });
 
   async function buildAppState(extra = {}) {
-    const [settings, language] = await Promise.all([settingsStore.load(), loadLanguage()]);
+    const [settings, language] = await Promise.all([
+      settingsStore.load(),
+      loadLanguage(),
+      taskManager.refreshRunningCodexModels(),
+    ]);
     const [piStatus, codexStatus, claudeStatus] = await Promise.all([
       resolvePiExecutable(settings.piPath),
       resolveCodexExecutable(settings.codexPath),
@@ -134,7 +139,8 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
       piStatus,
       codexStatus,
       claudeStatus,
-      modelsCache: taskManager.modelsCache,
+      modelsByHarness: taskManager.getAllModelsCaches(),
+      modelsCache: taskManager.getModelsCache(settings.harness),
       recentTasks: taskManager.listTasks({ limit: 25 }),
       settingsPath: settingsStore.filePath,
       boards: boards.list(),
@@ -301,21 +307,32 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
     server,
     'app_refresh_models',
     {
-      title: 'Refresh Harness Availability',
-      description: 'App-only tool to check executables and refresh the model list when Pi is selected.',
-      inputSchema: {},
+      title: 'Refresh Harness Availability and Models',
+      description: 'App-only tool to check executables and refresh the model list for the selected or requested harness.',
+      inputSchema: {
+        harness: z.enum(HARNESSES).optional(),
+        refresh: z.boolean().optional(),
+        executablePath: z.string().optional(),
+      },
       _meta: {
         ui: {
           visibility: ['app'],
         },
       },
     },
-    async () => {
+    async ({ harness, refresh = true, executablePath } = {}) => {
       try {
-        if ((await settingsStore.load()).harness === 'pi') {
-          await taskManager.listModels({ refresh: true });
+        const current = await settingsStore.load();
+        const target = harness || current.harness;
+        await taskManager.listModels({ harness: target, refresh, executablePath });
+        const extra = {};
+        if (executablePath !== undefined && String(executablePath).trim() !== '') {
+          const trimmed = String(executablePath).trim();
+          if (target === 'codex') extra.codexStatus = await resolveCodexExecutable(trimmed);
+          else if (target === 'claude') extra.claudeStatus = await resolveClaudeExecutable(trimmed);
+          else extra.piStatus = await resolvePiExecutable(trimmed);
         }
-        return jsonToolResult(await buildAppState());
+        return jsonToolResult(await buildAppState(extra));
       } catch (err) {
         return errorToolResult(err);
       }
@@ -412,10 +429,13 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
   }, ({ expectedVersion }) => runUpdate(() => updates.install(expectedVersion)), true);
 
   const readBoardShape = { boardId, after: z.number().int().nonnegative().optional() };
-  const readAppBoard = ({ boardId, after }) => ({
-    ...(boardId ? boards.read(boardId, after) : {}),
-    boards: boards.list(),
-  });
+  const readAppBoard = async ({ boardId, after }) => {
+    await taskManager.refreshRunningCodexModels();
+    return {
+      ...(boardId ? boards.read(boardId, after) : {}),
+      boards: boards.list(),
+    };
+  };
   boardTool('pi_create_swarm', 'Create a shared Pi Swarm board and its named worker roster.', {
     title: z.string().trim().min(1).max(120),
     cwd: z.string(), hostBinding,
@@ -548,15 +568,16 @@ export function createSwarmPiServer({ dataDir, uiHtmlPath, pluginRoot = PLUGIN_R
   server.registerTool(
     'pi_list_models',
     {
-      title: 'List Pi Models',
-      description: 'Run `pi --list-models` when Pi is the selected harness.',
+      title: 'List Harness Models',
+      description: 'Discover available models from the selected or specified harness CLI (Pi, Codex, or Claude Code).',
       inputSchema: {
-        refresh: z.boolean().optional().describe('Bypass cache and re-run pi --list-models'),
+        refresh: z.boolean().optional().describe('Bypass cache and re-query the harness CLI'),
+        harness: z.enum(HARNESSES).optional().describe('Optional harness to query (defaults to the active harness in Settings)'),
       },
     },
-    async ({ refresh } = {}) => {
+    async ({ refresh, harness } = {}) => {
       try {
-        const result = await taskManager.listModels({ refresh: Boolean(refresh) });
+        const result = await taskManager.listModels({ refresh: Boolean(refresh), harness });
         return jsonToolResult(result);
       } catch (err) {
         return errorToolResult(err);
